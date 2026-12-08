@@ -705,12 +705,12 @@ describe('getDocumentContent', () => {
       text: () => Promise.resolve(htmlContent),
     });
 
-    const result = await getDocumentContent('https://example.com/doc.html');
+    const result = await getDocumentContent('https://ris.bka.gv.at/doc.html');
 
     expect(result).toBe(htmlContent);
   });
 
-  it('should call correct URL', async () => {
+  it('should call correct URL with manual redirect mode', async () => {
     mockFetch.mockResolvedValue({
       ok: true,
       text: () => Promise.resolve('content'),
@@ -722,8 +722,163 @@ describe('getDocumentContent', () => {
       'https://ris.bka.gv.at/Dokument.wxe?Dokumentnummer=NOR40000001',
       expect.objectContaining({
         method: 'GET',
+        redirect: 'manual',
       }),
     );
+  });
+
+  it('should reject disallowed initial URLs before fetching', async () => {
+    await expect(getDocumentContent('https://example.com/doc.html')).rejects.toThrow(RISAPIError);
+    await expect(getDocumentContent('https://ris.bka.gv.at:8443/doc.html')).rejects.toThrow(
+      RISAPIError,
+    );
+    await expect(getDocumentContent('https://user:pass@ris.bka.gv.at/doc.html')).rejects.toThrow(
+      RISAPIError,
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('should follow redirects between allowed HTTPS RIS hosts', async () => {
+    const startUrl = 'https://ogd.ris.bka.gv.at/eli/bgbl/ii/2014/95/P1/NOR40162093';
+    const targetUrl = 'https://ris.bka.gv.at/eli/bgbl/ii/2014/95/P1/NOR40162093';
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 301,
+        headers: new Headers({ location: targetUrl }),
+        text: () => Promise.resolve(''),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: () => Promise.resolve('<html>redirected</html>'),
+      });
+
+    const result = await getDocumentContent(startUrl);
+
+    expect(result).toBe('<html>redirected</html>');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch).toHaveBeenNthCalledWith(
+      1,
+      startUrl,
+      expect.objectContaining({ redirect: 'manual' }),
+    );
+    expect(mockFetch).toHaveBeenNthCalledWith(
+      2,
+      targetUrl,
+      expect.objectContaining({ redirect: 'manual' }),
+    );
+  });
+
+  it('should follow relative redirects on an allowed RIS host', async () => {
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: '/Dokumente/Landesnormen/LST1/LST1.html' }),
+        text: () => Promise.resolve(''),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: () => Promise.resolve('<html>relative</html>'),
+      });
+
+    const result = await getDocumentContent(
+      'https://ris.bka.gv.at/Dokumente/LrStmk/LST1/LST1.html',
+    );
+
+    expect(result).toBe('<html>relative</html>');
+    expect(mockFetch).toHaveBeenNthCalledWith(
+      2,
+      'https://ris.bka.gv.at/Dokumente/Landesnormen/LST1/LST1.html',
+      expect.anything(),
+    );
+  });
+
+  it('should upgrade HTTP redirects on an allowed RIS host to HTTPS without emitting plaintext HTTP', async () => {
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 301,
+        headers: new Headers({
+          location: 'http://ris.bka.gv.at/Dokumente/Landesnormen/LST40034250/LST40034250.html',
+        }),
+        text: () => Promise.resolve(''),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: () => Promise.resolve('<html>upgraded</html>'),
+      });
+
+    const result = await getDocumentContent(
+      'https://ris.bka.gv.at/Dokumente/LrStmk/LST40034250/LST40034250.html',
+    );
+
+    expect(result).toBe('<html>upgraded</html>');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch).toHaveBeenNthCalledWith(
+      2,
+      'https://ris.bka.gv.at/Dokumente/Landesnormen/LST40034250/LST40034250.html',
+      expect.anything(),
+    );
+  });
+
+  it('should block redirects to disallowed hosts, custom ports, or credentialed URLs', async () => {
+    const blockedTargets = [
+      'https://evil.com/steal.html',
+      'http://169.254.169.254/latest/meta-data/',
+      '//evil.com/protocol-relative.html',
+      'https://ris.bka.gv.at:8443/doc.html',
+      'http://ris.bka.gv.at:8080/doc.html',
+      'https://user:pass@ris.bka.gv.at/doc.html',
+    ];
+
+    for (const target of blockedTargets) {
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: target }),
+        text: () => Promise.resolve(''),
+      });
+
+      await expect(getDocumentContent('https://ris.bka.gv.at/start.html')).rejects.toThrow(
+        RISAPIError,
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('should throw RISAPIError on redirect without Location header', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 302,
+      headers: new Headers(),
+      text: () => Promise.resolve(''),
+    });
+
+    await expect(getDocumentContent('https://ris.bka.gv.at/start.html')).rejects.toThrow(
+      RISAPIError,
+    );
+  });
+
+  it('should throw RISAPIError when redirect limit is exceeded', async () => {
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 302,
+      headers: new Headers({ location: 'https://ris.bka.gv.at/loop.html' }),
+      text: () => Promise.resolve(''),
+    });
+
+    await expect(getDocumentContent('https://ris.bka.gv.at/loop.html')).rejects.toThrow(
+      /Too many redirects/,
+    );
+    expect(mockFetch).toHaveBeenCalledTimes(6);
   });
 
   it('should throw RISAPIError on HTTP error', async () => {
@@ -733,10 +888,10 @@ describe('getDocumentContent', () => {
       text: () => Promise.resolve('Internal Server Error'),
     });
 
-    await expect(getDocumentContent('https://example.com/doc.html')).rejects.toThrow(RISAPIError);
+    await expect(getDocumentContent('https://ris.bka.gv.at/doc.html')).rejects.toThrow(RISAPIError);
 
     try {
-      await getDocumentContent('https://example.com/doc.html');
+      await getDocumentContent('https://ris.bka.gv.at/doc.html');
     } catch (e) {
       expect(e).toBeInstanceOf(RISAPIError);
       expect((e as RISAPIError).statusCode).toBe(500);
@@ -750,7 +905,7 @@ describe('getDocumentContent', () => {
       return Promise.reject(error);
     });
 
-    await expect(getDocumentContent('https://example.com/doc.html', 100)).rejects.toThrow(
+    await expect(getDocumentContent('https://ris.bka.gv.at/doc.html', 100)).rejects.toThrow(
       RISTimeoutError,
     );
   });
@@ -758,7 +913,7 @@ describe('getDocumentContent', () => {
   it('should throw RISAPIError on network error', async () => {
     mockFetch.mockRejectedValue(new Error('Network failure'));
 
-    await expect(getDocumentContent('https://example.com/doc.html')).rejects.toThrow(RISAPIError);
+    await expect(getDocumentContent('https://ris.bka.gv.at/doc.html')).rejects.toThrow(RISAPIError);
   });
 
   it('should re-throw RISAPIError without wrapping', async () => {
@@ -766,7 +921,7 @@ describe('getDocumentContent', () => {
     mockFetch.mockRejectedValue(originalError);
 
     try {
-      await getDocumentContent('https://example.com/doc.html');
+      await getDocumentContent('https://ris.bka.gv.at/doc.html');
     } catch (e) {
       expect(e).toBe(originalError);
       expect((e as RISAPIError).statusCode).toBe(403);
@@ -776,7 +931,7 @@ describe('getDocumentContent', () => {
   it('should handle non-Error thrown values', async () => {
     mockFetch.mockRejectedValue('string error');
 
-    await expect(getDocumentContent('https://example.com/doc.html')).rejects.toThrow(RISAPIError);
+    await expect(getDocumentContent('https://ris.bka.gv.at/doc.html')).rejects.toThrow(RISAPIError);
   });
 
   it('should use default timeout of 30 seconds', async () => {
@@ -786,7 +941,7 @@ describe('getDocumentContent', () => {
       text: () => Promise.resolve('content'),
     });
 
-    const result = await getDocumentContent('https://example.com/doc.html');
+    const result = await getDocumentContent('https://ris.bka.gv.at/doc.html');
     expect(result).toBe('content');
   });
 });

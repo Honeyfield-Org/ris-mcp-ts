@@ -65,6 +65,10 @@ const DEFAULT_TIMEOUT = 30000; // 30 seconds in milliseconds
 
 /** HTTP status codes treated as transient and worth a single retry. */
 const TRANSIENT_STATUS_CODES = new Set([502, 503, 504]);
+/** HTTP status codes that carry a redirect `Location` header. */
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+/** Maximum redirect hops followed when fetching a RIS document. */
+const MAX_DOCUMENT_REDIRECTS = 5;
 /** Delay before the single retry of a transient failure. */
 const RETRY_DELAY_MS = 500;
 
@@ -124,15 +128,57 @@ export const ALLOWED_DOCUMENT_HOSTNAMES: readonly string[] = Object.freeze([
 ]);
 
 /**
- * Validate that a URL points to an allowed RIS domain (HTTPS only).
+ * Validate that a URL points to an allowed RIS domain (HTTPS, default port,
+ * no embedded credentials).
  */
 export function isAllowedUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'https:' && ALLOWED_DOCUMENT_HOSTNAMES.includes(parsed.hostname);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.port === '' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      ALLOWED_DOCUMENT_HOSTNAMES.includes(parsed.hostname)
+    );
   } catch {
     return false;
   }
+}
+
+/**
+ * Resolve and validate a redirect `Location` header against the SSRF allowlist.
+ *
+ * Legacy RIS Landesrecht routes (e.g. `/Dokumente/LrStmk/...`) reply with a
+ * 301 to `http://ris.bka.gv.at/Dokumente/Landesnormen/...`, which immediately
+ * redirects back to HTTPS (RIS hosts serve HSTS with `includeSubDomains`).
+ * Upgrading a default-port `http:` redirect on an already-allowlisted RIS host
+ * to `https:` mirrors browser HSTS behavior so we never emit plaintext HTTP
+ * while keeping direct Landesrecht fetches working.
+ */
+function resolveAllowedRedirectUrl(location: string, baseUrl: string, status: number): string {
+  let resolved: URL;
+  try {
+    resolved = new URL(location, baseUrl);
+  } catch {
+    throw new RISAPIError('Redirect target URL is invalid', status);
+  }
+
+  if (
+    resolved.protocol === 'http:' &&
+    resolved.port === '' &&
+    resolved.username === '' &&
+    resolved.password === '' &&
+    ALLOWED_DOCUMENT_HOSTNAMES.includes(resolved.hostname)
+  ) {
+    resolved.protocol = 'https:';
+  }
+
+  if (!isAllowedUrl(resolved.href)) {
+    throw new RISAPIError('Redirect target URL is not allowed', status);
+  }
+
+  return resolved.href;
 }
 
 /**
@@ -370,32 +416,67 @@ export async function searchHistory(
 
 /**
  * Fetch HTML content from a document URL.
+ *
+ * Enforces {@link isAllowedUrl} on the initial URL and on every redirect hop
+ * (manual redirect handling, max {@link MAX_DOCUMENT_REDIRECTS} hops).
  */
 export async function getDocumentContent(
   url: string,
   timeout = DEFAULT_TIMEOUT,
   signal?: AbortSignal,
 ): Promise<string> {
+  if (!isAllowedUrl(url)) {
+    throw new RISAPIError('Document URL is not allowed');
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeout);
+  const combinedSignal = withTimeoutSignal(controller.signal, signal);
 
   try {
-    const response = await risFetch(url, {
-      method: 'GET',
-      signal: withTimeoutSignal(controller.signal, signal),
-    });
+    let currentUrl = url;
 
-    clearTimeout(timeoutId);
+    for (let redirects = 0; ; redirects++) {
+      const response = await risFetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: combinedSignal,
+      });
 
-    if (!response.ok) {
-      const text = await response.text();
-      throw new RISAPIError(
-        `HTTP error ${response.status} fetching document: ${text}`,
-        response.status,
-      );
+      if (REDIRECT_STATUS_CODES.has(response.status)) {
+        void response.body?.cancel().catch(() => undefined);
+
+        if (redirects >= MAX_DOCUMENT_REDIRECTS) {
+          throw new RISAPIError(
+            `Too many redirects fetching document (max ${MAX_DOCUMENT_REDIRECTS})`,
+            response.status,
+          );
+        }
+
+        const location = response.headers?.get('location')?.trim();
+        if (!location) {
+          throw new RISAPIError(
+            `HTTP error ${response.status} fetching document: redirect without Location header`,
+            response.status,
+          );
+        }
+
+        currentUrl = resolveAllowedRedirectUrl(location, currentUrl, response.status);
+        continue;
+      }
+
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        const text = await response.text();
+        throw new RISAPIError(
+          `HTTP error ${response.status} fetching document: ${text}`,
+          response.status,
+        );
+      }
+
+      return await response.text();
     }
-
-    return await response.text();
   } catch (e) {
     clearTimeout(timeoutId);
 
