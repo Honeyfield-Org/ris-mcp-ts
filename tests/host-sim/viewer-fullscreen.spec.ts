@@ -346,6 +346,10 @@ test('a geometry change preserves the reading position by content offset', async
   expect(after.heading).toBeGreaterThanOrEqual(0);
   expect(after.heading).toBeLessThan(8);
 
+  // A fixed wait rather than a retrying assertion: the re-anchor scrolls the
+  // pane, that scroll is read back 500ms later (ANCHOR_DEBOUNCE_MS), and a
+  // retrying assertion would pass before that timer could move the mark.
+  await page.waitForTimeout(800);
   await expect(current).toHaveAttribute('data-offset', '10000');
   await textPane.focus();
   await textPane.evaluate((pane) => {

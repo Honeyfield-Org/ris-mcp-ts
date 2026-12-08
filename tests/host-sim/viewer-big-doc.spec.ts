@@ -5,6 +5,7 @@ import {
   BIG_DOKUMENTNUMMER,
   BIG_MOUNT_PROGRESS,
   BIG_MOUNT_TEXT,
+  BIG_OUTLINE,
   BIG_SOURCE_URL,
   BIG_TOTAL,
   bigChunk,
@@ -244,4 +245,63 @@ test('a rail click jumps, fetching an unloaded target with visible loading feedb
 
   expect(await callOffsets(page)).toEqual([0, 25_000, 70_000]);
   await expect(widget.locator('.ris-notice-title')).toHaveCount(0);
+});
+
+test('a rail click on a short closing section keeps that entry current once the scroll settles', async ({
+  page,
+}) => {
+  // The opening section with a closing section of one short line appended, and
+  // no further text: the pane cannot scroll that heading up to its top edge,
+  // because there is not a screen of text left below it to scroll into.
+  const opening = bigChunk(0);
+  const closingOffset = opening.text.length + 1;
+  const text = `${opening.text}\n## Schlussbestimmung\nText.`;
+  const closing: DocumentChunk = {
+    ...opening,
+    text,
+    total_length: text.length,
+    next_offset: null,
+    outline: [
+      ...BIG_OUTLINE.filter((entry) => entry.offset < closingOffset),
+      { level: 2, label: 'Schlussbestimmung', offset: closingOffset, span: 26 },
+    ],
+  };
+
+  await page.goto('about:blank');
+  await page.evaluate(installHostSim, {
+    widgetHtml: VIEWER_HTML,
+    mountResult: sectionResult(closing),
+    // The eager offset-0 call answers with the same complete document.
+    callAnswers: [{ result: sectionResult(closing) }],
+  });
+
+  const widget = page.frameLocator('iframe');
+  const textPane = widget.locator('.ris-doc-text');
+  const current = widget.locator('.ris-outline-jump[aria-current="true"]');
+
+  await expect(widget.locator('.ris-outline-jump')).toHaveCount(4);
+  await expect(widget.locator('.ris-doc-progress')).toHaveText('100,0 % geladen');
+  expect(await callOffsets(page)).toEqual([0]);
+
+  await widget.locator(`.ris-outline-jump[data-offset="${closingOffset}"]`).click();
+  await expect(current).toHaveAttribute('data-offset', String(closingOffset));
+  await expect(widget.locator(`#ris-sec-${closingOffset}`)).toBeFocused();
+
+  // What makes the claim below say something: the jump really left the heading
+  // below the top edge of the pane, where the scroll-driven anchor does not
+  // count it as reached.
+  const headingTop = await textPane.evaluate((pane, id) => {
+    const heading = pane.querySelector(`#${id}`);
+    return heading
+      ? heading.getBoundingClientRect().top - pane.getBoundingClientRect().top
+      : Number.NaN;
+  }, `ris-sec-${closingOffset}`);
+  expect(headingTop).toBeGreaterThan(1);
+
+  // A fixed wait rather than a retrying assertion: the scroll the jump caused is
+  // read back 500ms later (ANCHOR_DEBOUNCE_MS), and a retrying assertion passes
+  // at once — before that timer has fired and could move the mark.
+  await page.waitForTimeout(800);
+  await expect(current).toHaveAttribute('data-offset', String(closingOffset));
+  await expect(widget.locator(`#ris-sec-${closingOffset}`)).toBeFocused();
 });

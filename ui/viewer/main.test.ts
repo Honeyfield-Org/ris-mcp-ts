@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BIG_DOKUMENTNUMMER,
   BIG_OUTLINE,
+  BIG_TOTAL,
   bigChunk,
   DECISION_OUTLINE,
   documentResult,
@@ -1347,5 +1348,49 @@ describe('a geometry change while reading', () => {
 
     expect(currentJumpLabel()).toBe(BIG_OUTLINE[5].label);
     expect(document.activeElement?.id).toBe(`ris-sec-${BIG_OUTLINE[5].offset}`);
+  });
+
+  it('marks no rail entry while a shifted document reloads its opening section', async () => {
+    await openBigDocument();
+
+    // A reading position inside the loaded text, so the stale offset points past
+    // more than one entry of any outline that replaces this one.
+    view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump')[2].click();
+    await settle();
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+
+    // The section the reader jumps to measures differently from the document on
+    // screen, so the viewer reloads the opening section for a fresh outline. That
+    // reload is held open: the rail drawn in between must not mark an entry by an
+    // offset measured against the outline it is replacing.
+    const shifted = bigSection(BIG_OUTLINE[5].offset);
+    // The section carries an outline in the new measure as well — the server
+    // sends one with the opening section only, but the viewer must not depend on
+    // that to keep a stale offset off the rail.
+    shifted.structuredContent = {
+      ...bigChunk(BIG_OUTLINE[5].offset),
+      total_length: BIG_TOTAL + 4567,
+      outline: BIG_OUTLINE.map((entry) => ({ ...entry, offset: entry.offset + 4567 })),
+    };
+    let release: (payload: ToolPayload) => void = () => undefined;
+    (bridge.callTool as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(shifted)
+      .mockReturnValueOnce(
+        new Promise<ToolPayload>((resolve) => {
+          release = resolve;
+        }),
+      );
+
+    view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump')[5].click();
+    await settle();
+
+    expect(calls().at(-1)).toEqual({
+      name: 'ris_dokument_abschnitt',
+      arguments: { dokumentnummer: BIG_DOKUMENTNUMMER, offset: 0 },
+    });
+    expect(currentJumpLabel()).toBeUndefined();
+
+    release(bigSection(0));
+    await settle();
   });
 });

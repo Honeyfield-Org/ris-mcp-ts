@@ -105,6 +105,14 @@ let queuedJump: number | null = null;
 /** Reading position, in characters into the document text. */
 let anchorOffset = 0;
 let anchorTimer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * Where the pane stood right after the viewer scrolled it to a section, or
+ * `null` once the reader has scrolled since. A section too short to reach the
+ * top of the pane — the last one, typically — stays below it after a jump, and
+ * the scroll the jump itself fired must not hand the rail back to the section
+ * before it.
+ */
+let jumpScrollTop: number | null = null;
 /** Fingerprint of the snapshot last handed to the host. */
 let persisted: string | null = null;
 /** Why nothing more can be loaded, re-asserted on every later render. */
@@ -169,9 +177,11 @@ function render(): void {
   observeSentinel();
 
   if (pendingAnchor !== null && focusAfterJump(view, pendingAnchor)) {
-    anchorOffset = pendingAnchor;
+    landedOn(pendingAnchor);
     pendingAnchor = null;
-  } else {
+  } else if (pendingLabel === null) {
+    // While a label waits to be relocated, `anchorOffset` is measured against
+    // an outline that no longer exists, so it would mark a stranger's entry.
     markCurrentSection(view, anchorOffset);
   }
 
@@ -233,7 +243,7 @@ async function toggleFullscreen(): Promise<void> {
  */
 function jumpTo(offset: number): void {
   if (focusAfterJump(view, offset)) {
-    anchorOffset = offset;
+    landedOn(offset);
     persist();
     return;
   }
@@ -510,9 +520,19 @@ function visibleAnchor(): number {
   return best;
 }
 
+/** The viewer scrolled to `offset` itself: that section is the reading position. */
+function landedOn(offset: number): void {
+  anchorOffset = offset;
+  jumpScrollTop = rendered?.textPane.scrollTop ?? null;
+}
+
 function onScroll(): void {
   clearTimeout(anchorTimer);
   anchorTimer = setTimeout(() => {
+    // The pane has not moved since a jump put it there: the scroll was ours.
+    if (rendered?.textPane.scrollTop === jumpScrollTop) return;
+    jumpScrollTop = null;
+
     const next = visibleAnchor();
     if (next === anchorOffset) return;
 
