@@ -219,6 +219,12 @@ test('a rail click jumps, fetching an unloaded target with visible loading feedb
   await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
   await expect(widget.locator('.ris-skeleton-label')).toHaveText('Abschnitt wird geladen …');
 
+  await expect(
+    widget
+      .getByRole('status', { name: '', exact: true })
+      .filter({ hasText: 'Abschnitt wird geladen …' }),
+  ).toHaveCount(1);
+
   // Arrival: the target section renders and the clicked entry is current.
   await expect(textPane).toContainText('Abschnitt 8 — Datensicherheit');
   await expect(widget.locator('.ris-outline-jump[data-offset="70000"]')).toHaveAttribute(

@@ -298,7 +298,7 @@ function nonsense(): ToolPayload {
 
 beforeEach(() => {
   document.body.innerHTML =
-    '<p id="nojs-marker"></p><main id="ris-view"></main><div id="ris-status"></div>';
+    '<p id="nojs-marker"></p><main id="ris-view"></main><div id="ris-status"></div><div id="ris-loading-announcement" role="status"></div>';
   observers.length = 0;
   vi.stubGlobal('IntersectionObserver', TestIntersectionObserver);
 
@@ -319,6 +319,7 @@ beforeEach(() => {
 afterEach(() => {
   delete (globalThis as Record<string, unknown>).openai;
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -706,8 +707,10 @@ describe('loading further sections', () => {
     expect(text()).toContain('Zweiter Abschnitt.');
   });
 
-  it('says at the foot of the text that a section is on its way', async () => {
+  it('shows prefetch immediately and announces it only after one second', async () => {
     await openDocument();
+    vi.useFakeTimers();
+    const region = document.getElementById('ris-loading-announcement');
     const finish = answersWhenTold();
 
     await scrollToEnd();
@@ -716,9 +719,11 @@ describe('loading further sections', () => {
     // reader is still several screens away when the call starts and nothing on
     // screen would otherwise say that more is coming.
     expect(loadingLabel()?.textContent).toBe(COPY.loadingMore);
-    // Announced rather than hidden — it sits beside the sentinel, which is
-    // `aria-hidden` and would swallow it.
-    expect(loadingLabel()?.getAttribute('role')).toBe('status');
+    expect(loadingLabel()?.getAttribute('aria-hidden')).toBe('true');
+    vi.advanceTimersByTime(999);
+    expect(region?.textContent).toBe('');
+    vi.advanceTimersByTime(1);
+    expect(region?.textContent).toBe(COPY.loadingMore);
     // A targeted insert, not a re-render: re-rendering here would re-arm the
     // observer this very call disarmed, and one section at a time would go.
     expect(liveObservers()).toHaveLength(0);
@@ -726,17 +731,34 @@ describe('loading further sections', () => {
     await finish(section({ text: 'Zweiter Abschnitt.', next_offset: null, outline: undefined }));
 
     expect(loadingLabel()).toBeNull();
+    expect(document.getElementById('ris-loading-announcement')).toBe(region);
+    expect(region?.textContent).toBe('');
     expect(text()).toContain('Zweiter Abschnitt.');
   });
 
-  it('takes the label away again when the section fails', async () => {
+  it('keeps a quick successful prefetch silent', async () => {
     await openDocument();
+    vi.useFakeTimers();
+    const region = document.getElementById('ris-loading-announcement');
+    const finish = answersWhenTold();
+    await scrollToEnd();
+    expect(region?.textContent).toBe('');
+    await finish(section({ next_offset: null }));
+    vi.advanceTimersByTime(1000);
+    expect(region?.textContent).toBe('');
+  });
+
+  it('cancels the announcement when the section fails quickly', async () => {
+    await openDocument();
+    vi.useFakeTimers();
     const finish = answersWhenTold();
 
     await scrollToEnd();
     expect(loadingLabel()?.textContent).toBe(COPY.loadingMore);
 
     await finish(nonsense());
+    vi.advanceTimersByTime(1000);
+    expect(document.getElementById('ris-loading-announcement')?.textContent).toBe('');
 
     // The failure semantics are the existing ones — a notice under the text and
     // the gap marker as the way back. What must not survive is a label that
@@ -757,6 +779,7 @@ describe('loading further sections', () => {
 
     gap()?.click();
     await settle();
+    expect(document.getElementById('ris-loading-announcement')?.textContent).toBe(COPY.loadingMore);
     expect(calls()).toHaveLength(3);
 
     // A second press while the first request is still open. Only the in-flight
@@ -791,13 +814,14 @@ describe('jumping while a section is loading', () => {
     outline: GAZETTE_OUTLINE,
   };
 
-  it('runs the jump the reader pressed once the call in flight settles', async () => {
+  it('announces a queued jump immediately and runs it when the prefetch settles', async () => {
     await mount();
     deliverInput?.({ dokumentnummer: 'NOR1' });
     deliver(emptyPayload());
     answersWith(section(railed));
     await connect();
 
+    vi.useFakeTimers();
     const finish = answersWhenTold();
     await scrollToEnd();
 
@@ -806,6 +830,10 @@ describe('jumping while a section is loading', () => {
     // when an unrelated section arrives later.
     view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump')[3].click();
     await settle();
+    const region = document.getElementById('ris-loading-announcement');
+    expect(region?.textContent).toBe(COPY.loadingSection);
+    vi.advanceTimersByTime(1000);
+    expect(region?.textContent).toBe(COPY.loadingSection);
     expect(calls()).toHaveLength(2);
 
     await finish(section({ ...railed, text: 'Nachgeladen.', next_offset: null }));

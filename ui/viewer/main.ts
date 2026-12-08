@@ -52,6 +52,7 @@ const CHUNK_TOOL = 'ris_dokument_abschnitt';
  * hide 10-15 seconds of host-call latency at reading pace (#93).
  */
 const PREFETCH_MARGIN = '2000px 0px';
+const PREFETCH_ANNOUNCEMENT_DELAY_MS = 1000;
 
 /** How long scrolling settles before the reading position is stored. */
 const ANCHOR_DEBOUNCE_MS = 500;
@@ -68,6 +69,7 @@ function byId(id: string): HTMLElement {
 const marker = byId('nojs-marker');
 const view = byId('ris-view');
 const statusArea = byId('ris-status');
+const loadingAnnouncement = byId('ris-loading-announcement');
 
 /** The document on screen, or `null` while there is none. */
 let state: ViewerState | null = null;
@@ -238,6 +240,9 @@ function jumpTo(offset: number): void {
   // would leave the reader pressing a button that does nothing.
   if (pending) {
     queuedJump = offset;
+    if (loadingAnnouncement.textContent !== COPY.loadingSection) {
+      loadingAnnouncement.textContent = COPY.loadingSection;
+    }
     return;
   }
 
@@ -316,32 +321,46 @@ function adoptChunk(offset: number, chunk: DocumentChunk, key: DocumentKey): boo
  * runs and re-attached afterwards, which is what keeps a burst of intersections
  * during fast scrolling from turning into a burst of tool calls.
  */
-async function loadSection(offset: number, mode: 'append' | 'replace'): Promise<void> {
+async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replace'): Promise<void> {
   const key = currentKey();
   if (!bridge || !key || pending || expired) return;
 
   pending = true;
   stopObserving();
 
-  if (mode === 'replace' && rendered) {
-    rendered.textPane.replaceChildren(createSkeleton(3, COPY.loadingSection));
-  }
-
-  // A targeted insert rather than a state flag: rendering it would mean a
-  // `render()` mid-flight, which re-arms the sentinel the call just disarmed.
-  // It goes beside the sentinel and not inside it, because that one is
-  // `aria-hidden` and would take the announcement down with it.
   let loadingNode: HTMLElement | null = null;
-  if (mode === 'append' && rendered) {
-    loadingNode = document.createElement('div');
-    loadingNode.className = 'ris-doc-loading';
-    loadingNode.setAttribute('role', 'status');
-    loadingNode.textContent = COPY.loadingMore;
-    rendered.textPane.append(loadingNode);
+  let announcementTimer: ReturnType<typeof setTimeout> | undefined;
+  if (rendered) {
+    const label = mode === 'replace' ? COPY.loadingSection : COPY.loadingMore;
+    if (mode === 'replace') {
+      loadingNode = createSkeleton(3, label);
+      loadingNode.setAttribute('aria-hidden', 'true');
+      rendered.textPane.replaceChildren(loadingNode);
+    } else {
+      loadingNode = document.createElement('div');
+      loadingNode.className = 'ris-doc-loading';
+      loadingNode.textContent = label;
+      loadingNode.setAttribute('aria-hidden', 'true');
+      rendered.textPane.append(loadingNode);
+    }
+    if (mode === 'prefetch') {
+      announcementTimer = setTimeout(() => {
+        if (queuedJump === null) loadingAnnouncement.textContent = label;
+      }, PREFETCH_ANNOUNCEMENT_DELAY_MS);
+    } else {
+      loadingAnnouncement.textContent = label;
+    }
   }
 
   try {
-    const payload = await bridge.callTool({ name: CHUNK_TOOL, arguments: { ...key, offset } });
+    let payload: ToolPayload;
+    try {
+      payload = await bridge.callTool({ name: CHUNK_TOOL, arguments: { ...key, offset } });
+    } finally {
+      // Finish this announcement before a shifted outline starts another load.
+      clearTimeout(announcementTimer);
+      loadingAnnouncement.textContent = '';
+    }
     const outcome = interpretPayload(payload, 'section');
 
     if (outcome.kind === 'chunk') {
@@ -425,7 +444,7 @@ async function loadSection(offset: number, mode: 'append' | 'replace'): Promise<
  */
 function eagerFirstSection(): void {
   if (!state?.provisional || pending || expired) return;
-  void loadSection(0, 'append');
+  void loadSection(0, 'prefetch');
 }
 
 // =============================================================================
@@ -456,7 +475,7 @@ function observeSentinel(): void {
 
   observer = new IntersectionObserver(
     (entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) void loadSection(offset, 'append');
+      if (entries.some((entry) => entry.isIntersecting)) void loadSection(offset, 'prefetch');
     },
     { root, rootMargin: PREFETCH_MARGIN },
   );
