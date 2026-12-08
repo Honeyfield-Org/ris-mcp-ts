@@ -300,7 +300,7 @@ Each tool lives in `src/tools/<name>.ts` and exports a `register<Name>Tool(serve
 - **Structured-content budget**: 45,000 characters of serialized `structuredContent` per search page (structured-search.ts `DEFAULT_STRUCTURED_CONTENT_BUDGET`, env `RIS_STRUCTURED_CONTENT_BUDGET`); a page over it is delivered at the next smaller RIS page size whose offset stays exact, never by cutting `documents[]`
 - **Document cache**: 10 entries / 1,000,000 characters / 10 min TTL per `registerAllTools()` call (document-cache.ts)
 - **Pagination**: 10/20/50/100 documents per page (mapped via `limitToDokumenteProSeite()` in types.ts)
-- **Allowed document hosts**: `data.bka.gv.at`, `www.ris.bka.gv.at`, `ris.bka.gv.at` (SSRF protection in client.ts)
+- **Allowed document hosts**: `data.bka.gv.at`, `www.ris.bka.gv.at`, `ris.bka.gv.at`, `ogd.ris.bka.gv.at` (SSRF protection in client.ts)
 
 ### Shared Vocabulary (`src/facets.ts`)
 
