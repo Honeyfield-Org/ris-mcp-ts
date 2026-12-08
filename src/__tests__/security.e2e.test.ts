@@ -124,6 +124,52 @@ describe('SSRF protection on ris_dokument', () => {
     expect(text).toContain('nicht erlaubt');
   });
 
+  it('should reject RIS URLs with non-default ports (issue #131)', async () => {
+    const result = await client.callTool({
+      name: 'ris_dokument',
+      arguments: { url: 'https://ogd.ris.bka.gv.at:8443/Dokumente/test.html' },
+    });
+
+    expect(result.isError).toBe(true);
+    const text = getResponseText(result);
+    expect(text).toContain('nicht erlaubt');
+  });
+
+  it('should reject RIS URLs with embedded credentials (issue #131)', async () => {
+    const result = await client.callTool({
+      name: 'ris_dokument',
+      arguments: { url: 'https://user:pass@ris.bka.gv.at/Dokumente/test.html' },
+    });
+
+    expect(result.isError).toBe(true);
+    const text = getResponseText(result);
+    expect(text).toContain('nicht erlaubt');
+  });
+
+  it('should block redirects from an allowed RIS host to an off-domain target (issue #131)', async () => {
+    const mockFetch = vi.fn(() =>
+      Promise.resolve({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'http://169.254.169.254/latest/meta-data/' }),
+        text: () => Promise.resolve(''),
+      }),
+    );
+    vi.stubGlobal('fetch', mockFetch);
+
+    try {
+      const result = await client.callTool({
+        name: 'ris_dokument',
+        arguments: { url: 'https://ogd.ris.bka.gv.at/Dokumente/redirect.html' },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('should still require either dokumentnummer or url', async () => {
     const result = await client.callTool({
       name: 'ris_dokument',
