@@ -14,6 +14,7 @@ import { COPY } from './copy.js';
 import {
   focusAfterJump,
   interpretPayload,
+  markCurrentSection,
   renderDocument,
   renderNotice,
   viewportHeight,
@@ -405,6 +406,20 @@ describe('the widget never interprets document text as markup', () => {
 // =============================================================================
 // Jumping, notices and the expired session
 // =============================================================================
+
+describe('markCurrentSection', () => {
+  it('uses the preceding rail entry for an unlisted offset and clears it above the first entry', () => {
+    const [container] = render({ totalLength: GAZETTE_TOTAL, outline: GAZETTE_OUTLINE });
+    const current = '.ris-outline-jump[aria-current="true"]';
+
+    markCurrentSection(container, GAZETTE_OUTLINE[1].offset + 1);
+    expect(container.querySelector(current)?.getAttribute('data-offset')).toBe(
+      String(GAZETTE_OUTLINE[1].offset),
+    );
+    markCurrentSection(container, 0);
+    expect(container.querySelector(current)).toBeNull();
+  });
+});
 
 describe('focusAfterJump', () => {
   it('moves focus and aria-current to the section', () => {

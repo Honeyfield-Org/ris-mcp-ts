@@ -22,6 +22,7 @@ import { COPY } from './copy.js';
 import {
   focusAfterJump,
   interpretPayload,
+  markCurrentSection,
   renderDocument,
   renderNotice,
   viewportHeight,
@@ -170,6 +171,8 @@ function render(): void {
   if (pendingAnchor !== null && focusAfterJump(view, pendingAnchor)) {
     anchorOffset = pendingAnchor;
     pendingAnchor = null;
+  } else {
+    markCurrentSection(view, anchorOffset);
   }
 
   persist();
@@ -514,6 +517,7 @@ function onScroll(): void {
     if (next === anchorOffset) return;
 
     anchorOffset = next;
+    markCurrentSection(view, next);
     persist();
   }, ANCHOR_DEBOUNCE_MS);
 }
