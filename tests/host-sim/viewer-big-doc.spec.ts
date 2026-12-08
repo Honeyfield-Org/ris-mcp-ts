@@ -305,3 +305,56 @@ test('a rail click on a short closing section keeps that entry current once the 
   await expect(current).toHaveAttribute('data-offset', String(closingOffset));
   await expect(widget.locator(`#ris-sec-${closingOffset}`)).toBeFocused();
 });
+
+test('a rail click during a prefetch announces the section load once', async ({ page }) => {
+  await page.goto('about:blank');
+  await page.evaluate(installHostSim, {
+    widgetHtml: VIEWER_HTML,
+    mountResult: BIG_MOUNT_RESULT,
+    // The eager offset-0 call, a scroll-driven prefetch slow enough to click
+    // into, and the section the click asks for once that prefetch has settled.
+    callAnswers: [
+      { result: sectionResult(bigChunk(0)) },
+      { delayMs: 1_400, result: sectionResult(bigChunk(25_000)) },
+      { delayMs: 1_000, result: sectionResult(bigChunk(70_000)) },
+    ],
+  });
+
+  const widget = page.frameLocator('iframe');
+  const textPane = widget.locator('.ris-doc-text');
+  const announcement = widget.locator('#ris-loading-announcement');
+  await expect(widget.locator('.ris-outline-jump')).toHaveCount(10);
+
+  // Every non-empty text the live region ever carries, in order. A screen reader
+  // speaks each write, so the count of writes is what the reader hears — the
+  // region's text at any single moment cannot tell one announcement from two.
+  await announcement.evaluate((region) => {
+    const writes: string[] = [];
+    Object.assign(window, { __announcements: writes });
+    new MutationObserver(() => {
+      const text = region.textContent;
+      if (text) writes.push(text);
+    }).observe(region, { childList: true, characterData: true, subtree: true });
+  });
+
+  await textPane.evaluate((pane) => {
+    pane.scrollTop = pane.scrollHeight;
+  });
+  await expect(widget.locator('.ris-doc-loading')).toHaveText('Abschnitt lädt …');
+
+  // The click lands while the prefetch is in flight: it is queued, announced at
+  // once, and fetched after the prefetch settles.
+  await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
+  await expect(widget.locator('#ris-sec-70000')).toBeAttached();
+
+  const writes = await announcement.evaluate(
+    () => (window as unknown as { __announcements: string[] }).__announcements,
+  );
+  // One click, one announcement — not one for the queued click and a second for
+  // the load that click becomes. The prefetch's own delayed label never speaks:
+  // the queued jump supersedes it.
+  expect(writes).toEqual(['Abschnitt wird geladen …']);
+  await expect(announcement).toHaveText('');
+
+  expect(await callOffsets(page)).toEqual([0, 25_000, 70_000]);
+});

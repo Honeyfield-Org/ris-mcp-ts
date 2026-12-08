@@ -360,7 +360,9 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
       announcementTimer = setTimeout(() => {
         if (queuedJump === null) loadingAnnouncement.textContent = label;
       }, PREFETCH_ANNOUNCEMENT_DELAY_MS);
-    } else {
+    } else if (loadingAnnouncement.textContent !== label) {
+      // A jump queued behind another call already announced itself when it was
+      // clicked; writing the same words again would announce them twice.
       loadingAnnouncement.textContent = label;
     }
   }
@@ -370,9 +372,10 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
     try {
       payload = await bridge.callTool({ name: CHUNK_TOOL, arguments: { ...key, offset } });
     } finally {
-      // Finish this announcement before a shifted outline starts another load.
+      // Finish this announcement before a shifted outline starts another load —
+      // unless a queued jump owns it, which then carries it to its own load.
       clearTimeout(announcementTimer);
-      loadingAnnouncement.textContent = '';
+      if (queuedJump === null) loadingAnnouncement.textContent = '';
     }
     const outcome = interpretPayload(payload, 'section');
 
@@ -425,6 +428,7 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
     pendingAnchor = null;
     pendingLabel = null;
     queuedJump = null;
+    loadingAnnouncement.textContent = '';
 
     if (state) render();
     else showStatus('error', COPY.sessionExpired);
@@ -439,7 +443,11 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
     // waited for is on screen — which may even be the one it wanted.
     const queued = queuedJump;
     queuedJump = null;
-    if (queued !== null && !expired) jumpTo(queued);
+    if (queued !== null) {
+      if (!expired) jumpTo(queued);
+      // The queued jump found its section on screen: nothing is loading any more.
+      if (!pending) loadingAnnouncement.textContent = '';
+    }
   }
 }
 
