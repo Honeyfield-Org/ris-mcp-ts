@@ -312,10 +312,11 @@ test('a rail click during a prefetch announces the section load once', async ({ 
     widgetHtml: VIEWER_HTML,
     mountResult: BIG_MOUNT_RESULT,
     // The eager offset-0 call, a scroll-driven prefetch slow enough to click
-    // into, and the section the click asks for once that prefetch has settled.
+    // into on any machine, and the section the click asks for once that
+    // prefetch has settled.
     callAnswers: [
       { result: sectionResult(bigChunk(0)) },
-      { delayMs: 1_400, result: sectionResult(bigChunk(25_000)) },
+      { delayMs: 4_000, result: sectionResult(bigChunk(25_000)) },
       { delayMs: 1_000, result: sectionResult(bigChunk(70_000)) },
     ],
   });
@@ -342,19 +343,74 @@ test('a rail click during a prefetch announces the section load once', async ({ 
   });
   await expect(widget.locator('.ris-doc-loading')).toHaveText('Abschnitt lädt …');
 
+  // Only what the click causes is measured. Whether the prefetch's own delayed
+  // label has spoken by now depends on how long the steps above took — it is
+  // the prefetch's announcement, legitimately, and not what this spec is about.
+  await announcement.evaluate(() => {
+    (window as unknown as { __announcements: string[] }).__announcements.length = 0;
+  });
+
   // The click lands while the prefetch is in flight: it is queued, announced at
   // once, and fetched after the prefetch settles.
   await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
-  await expect(widget.locator('#ris-sec-70000')).toBeAttached();
+  // The prefetch is held for 4s and the section behind it takes another second.
+  await expect(widget.locator('#ris-sec-70000')).toBeAttached({ timeout: 10_000 });
 
   const writes = await announcement.evaluate(
     () => (window as unknown as { __announcements: string[] }).__announcements,
   );
   // One click, one announcement — not one for the queued click and a second for
-  // the load that click becomes. The prefetch's own delayed label never speaks:
-  // the queued jump supersedes it.
+  // the load that click becomes. Nor does the prefetch's delayed label speak
+  // after the click: the queued jump supersedes it.
   expect(writes).toEqual(['Abschnitt wird geladen …']);
   await expect(announcement).toHaveText('');
 
   expect(await callOffsets(page)).toEqual([0, 25_000, 70_000]);
+});
+
+test('a rail click into an unloaded section keeps the current entry while the section loads', async ({
+  page,
+}) => {
+  await page.goto('about:blank');
+  await page.evaluate(installHostSim, {
+    widgetHtml: VIEWER_HTML,
+    mountResult: BIG_MOUNT_RESULT,
+    // The eager offset-0 call, and a slow answer to the click this spec is
+    // about — slow enough that the anchor debounce runs out while it is open.
+    callAnswers: [
+      { result: sectionResult(bigChunk(0)) },
+      { delayMs: 2_500, result: sectionResult(bigChunk(70_000)) },
+    ],
+  });
+
+  const widget = page.frameLocator('iframe');
+  const current = widget.locator('.ris-outline-jump[aria-current="true"]');
+  await expect(widget.locator('.ris-outline-jump')).toHaveCount(10);
+
+  // A reading position that is not the first entry, so falling back to the top
+  // of the loaded text would show as a change of mark.
+  await widget.locator('.ris-outline-jump[data-offset="10000"]').click();
+  await expect(current).toHaveAttribute('data-offset', '10000');
+
+  // The click into an unloaded section swaps the text for a skeleton, which
+  // clamps the pane's scroll — a scroll nobody made by reading.
+  await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
+  await expect(widget.locator('.ris-skeleton-label')).toHaveText('Abschnitt wird geladen …');
+
+  // A fixed wait rather than a retrying assertion: that scroll is read back
+  // 500ms later (ANCHOR_DEBOUNCE_MS), and a retrying assertion would pass before
+  // the timer could move the mark. The answer is still 2.5s away.
+  await page.waitForTimeout(800);
+  await expect(widget.locator('.ris-skeleton-label')).toHaveCount(1);
+  // Read once, not retried: a retrying assertion would wait out the answer and
+  // pass on the mark the arrival sets.
+  expect(
+    await current.evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.offset)),
+  ).toEqual(['10000']);
+
+  // Arrival: the clicked entry becomes current.
+  await expect(widget.locator('#ris-sec-70000')).toBeAttached();
+  await expect(current).toHaveAttribute('data-offset', '70000');
+
+  expect(await callOffsets(page)).toEqual([0, 70_000]);
 });

@@ -1393,4 +1393,143 @@ describe('a geometry change while reading', () => {
     release(bigSection(0));
     await settle();
   });
+
+  // ---------------------------------------------------------------------------
+  // A document that measures differently from the one on screen
+  // ---------------------------------------------------------------------------
+
+  /** How far the refetched text sits from the one on screen. */
+  const SHIFT = 4567;
+  /** The same document behind a longer metadata header: every offset moves by SHIFT. */
+  const SHIFTED_TEXT = `${'x'.repeat(SHIFT - 1)}\n${[0, 25_000, 50_000, 75_000]
+    .map((offset) => bigChunk(offset).text)
+    .join('')}`;
+  const SHIFTED_TOTAL = SHIFTED_TEXT.length;
+  const SHIFTED_OUTLINE = BIG_OUTLINE.map((entry) => ({ ...entry, offset: entry.offset + SHIFT }));
+
+  /** One section of the shifted document; the outline rides along at offset 0 only. */
+  function shiftedSection(offset: number, outline = SHIFTED_OUTLINE): ToolPayload {
+    const end = Math.min(offset + 25_000, SHIFTED_TOTAL);
+    const chunk: DocumentChunk = {
+      dokumentnummer: BIG_DOKUMENTNUMMER,
+      text: SHIFTED_TEXT.slice(offset, end),
+      total_length: SHIFTED_TOTAL,
+      next_offset: end < SHIFTED_TOTAL ? end : null,
+      ...(offset === 0 ? { outline } : {}),
+    };
+    return { structuredContent: chunk, source: 'toolresult', text: '', isError: false };
+  }
+
+  /** From here on the server answers every call from the shifted document. */
+  function answersShifted(outline = SHIFTED_OUTLINE): void {
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockImplementation(
+      async (call: { arguments: { offset: number } }) =>
+        shiftedSection(call.arguments.offset, outline),
+    );
+  }
+
+  function callOffsets(): number[] {
+    return calls().map((call) => (call as { arguments: { offset: number } }).arguments.offset);
+  }
+
+  function jumps(): NodeListOf<HTMLButtonElement> {
+    return view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump');
+  }
+
+  it('marks no entry by a stale offset when the remembered heading is gone after a shift', async () => {
+    await openBigDocument();
+
+    jumps()[2].click();
+    await settle();
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+
+    // The refetched document no longer carries the heading the reader was in,
+    // so the label remembered across the shift finds nothing to relocate to.
+    const renamed = SHIFTED_OUTLINE.map((entry, index) =>
+      index === 2 ? { ...entry, label: 'Abschnitt 3 — Umbenannt' } : entry,
+    );
+    answersShifted(renamed);
+
+    // A prefetch, not a click: the only position in play is the reading one.
+    await scrollToEnd();
+    await settle();
+
+    expect(callOffsets()).toEqual([0, 25_000, 0]);
+    // The old reading offset, 20000, read against the new outline, lands in the
+    // entry before it — Abschnitt 2 at 14567 — which is a section the reader was
+    // never in. Nothing, or the top of the document, is what the viewer knows.
+    expect(currentJumpLabel()).not.toBe(BIG_OUTLINE[1].label);
+    expect([undefined, BIG_OUTLINE[0].label]).toContain(currentJumpLabel());
+  });
+
+  it('announces a rail click once when its answer shifts the document', async () => {
+    await openBigDocument();
+
+    const region = document.getElementById('ris-loading-announcement') as HTMLElement;
+    const writes: string[] = [];
+    new MutationObserver(() => {
+      if (region.textContent) writes.push(region.textContent);
+    }).observe(region, { childList: true, characterData: true, subtree: true });
+
+    answersShifted();
+    jumps()[5].click();
+    await settle();
+    await settle();
+
+    // The click, its shifted answer and the reload of the opening section that
+    // answer forces: one load as far as the reader is concerned.
+    expect(callOffsets()).toEqual([0, 50_000, 0]);
+    expect(writes).toEqual(['Abschnitt wird geladen …']);
+    expect(region.textContent).toBe('');
+  });
+
+  it('lands a rail click on the clicked heading when its answer shifts the document', async () => {
+    await openBigDocument();
+
+    jumps()[2].click();
+    await settle();
+
+    answersShifted();
+    jumps()[5].click();
+    await settle();
+    await settle();
+
+    // The click's own answer already holds the clicked heading in the new
+    // measure (50000 + 4567 lies inside 50000…75000), so nothing past the
+    // reload of the opening section needs fetching.
+    expect(callOffsets().slice(0, 3)).toEqual([0, 50_000, 0]);
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[5].label);
+    expect(document.activeElement?.id).toBe(`ris-sec-${SHIFTED_OUTLINE[5].offset}`);
+  });
+
+  it('replays a queued rail click at its new offset when the load before it shifts the document', async () => {
+    await openBigDocument();
+
+    // A prefetch held open, so the click below is queued behind it.
+    let release: (payload: ToolPayload) => void = () => undefined;
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockReturnValueOnce(
+      new Promise<ToolPayload>((resolve) => {
+        release = resolve;
+      }),
+    );
+    await scrollToEnd();
+    expect(callOffsets()).toEqual([0, 25_000]);
+
+    jumps()[7].click();
+    await settle();
+    expect(callOffsets()).toEqual([0, 25_000]);
+
+    answersShifted();
+    release(shiftedSection(25_000));
+    await settle();
+    await settle();
+    await settle();
+
+    // The prefetch's answer shifts the document; the opening section is
+    // reloaded for the new outline, and only then is the queued click replayed —
+    // at the clicked heading's offset in the new measure, not the old one.
+    expect(callOffsets()).toEqual([0, 25_000, 0, SHIFTED_OUTLINE[7].offset]);
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[7].label);
+    expect(document.activeElement?.id).toBe(`ris-sec-${SHIFTED_OUTLINE[7].offset}`);
+  });
 });

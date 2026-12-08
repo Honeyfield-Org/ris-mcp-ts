@@ -342,6 +342,8 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
   stopObserving();
 
   let loadingNode: HTMLElement | null = null;
+  /** True once a shifted outline handed everything on to a reload of offset 0. */
+  let handedOff = false;
   let announcementTimer: ReturnType<typeof setTimeout> | undefined;
   if (rendered) {
     const label = mode === 'replace' ? COPY.loadingSection : COPY.loadingMore;
@@ -372,10 +374,7 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
     try {
       payload = await bridge.callTool({ name: CHUNK_TOOL, arguments: { ...key, offset } });
     } finally {
-      // Finish this announcement before a shifted outline starts another load —
-      // unless a queued jump owns it, which then carries it to its own load.
       clearTimeout(announcementTimer);
-      if (queuedJump === null) loadingAnnouncement.textContent = '';
     }
     const outcome = interpretPayload(payload, 'section');
 
@@ -385,19 +384,33 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
       clearStatus();
 
       // Only a fresh outline can say where a remembered section sits now, and
-      // that arrives with the opening section alone.
+      // that arrives with the opening section alone. Every position still held —
+      // a jump waiting, a jump loading, the reading position — is measured
+      // against the outline just replaced; the one the reader asked for last
+      // survives as its heading, and none of them as an offset.
       if (shifted && offset !== 0) {
-        pendingLabel ??= anchorLabelFor(priorOutline, anchorOffset);
+        const wanted = queuedJump ?? pendingAnchor ?? anchorOffset;
+        pendingLabel = anchorLabelFor(priorOutline, wanted) ?? pendingLabel;
+        queuedJump = null;
+        pendingAnchor = null;
+        // No heading at or above it: the reader wanted the top of the document.
+        if (pendingLabel === null) anchorOffset = 0;
         render();
+        // The reload owns the call slot, the queue and the announcement from here.
+        handedOff = true;
         pending = false;
         await loadSection(0, 'replace');
         return;
       }
 
-      if (pendingLabel && state) {
-        const target = relocateAnchor(state.outline, pendingLabel, 0);
+      if (pendingLabel !== null && state) {
+        const target = relocateAnchor(state.outline, pendingLabel, pendingAnchor ?? 0);
         pendingLabel = null;
-        if (target > 0) pendingAnchor = target;
+        pendingAnchor = null;
+        anchorOffset = target;
+        // Replayed as a jump, which loads the section when it is not on screen —
+        // unless the reader has pressed a newer one meanwhile.
+        if (target > 0) queuedJump ??= target;
       }
 
       render();
@@ -428,24 +441,23 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
     pendingAnchor = null;
     pendingLabel = null;
     queuedJump = null;
-    loadingAnnouncement.textContent = '';
 
     if (state) render();
     else showStatus('error', COPY.sessionExpired);
   } finally {
-    pending = false;
-    // Every outcome that puts text on screen re-renders the pane without it;
-    // this covers the ones that leave the pane standing — a failure, an evicted
-    // session — where a label promising a section would outlive the section.
-    loadingNode?.remove();
+    if (!handedOff) {
+      pending = false;
+      // Every outcome that puts text on screen re-renders the pane without it;
+      // this covers the ones that leave the pane standing — a failure, an evicted
+      // session — where a label promising a section would outlive the section.
+      loadingNode?.remove();
 
-    // A jump the reader pressed while this call ran, now that the section it
-    // waited for is on screen — which may even be the one it wanted.
-    const queued = queuedJump;
-    queuedJump = null;
-    if (queued !== null) {
-      if (!expired) jumpTo(queued);
-      // The queued jump found its section on screen: nothing is loading any more.
+      // A jump the reader pressed while this call ran, now that the section it
+      // waited for is on screen — which may even be the one it wanted. Its
+      // announcement is still standing, so a load it starts does not repeat it.
+      const queued = queuedJump;
+      queuedJump = null;
+      if (queued !== null && !expired) jumpTo(queued);
       if (!pending) loadingAnnouncement.textContent = '';
     }
   }
@@ -517,10 +529,15 @@ function visibleAnchor(): number {
   const pane = rendered?.textPane;
   if (!pane) return anchorOffset;
 
+  // A skeleton standing in for a section being loaded holds no position at all,
+  // and the scroll its swap causes must not move the reader to the first one.
+  const sections = pane.querySelectorAll<HTMLElement>('[id^="ris-sec-"]');
+  if (sections.length === 0) return anchorOffset;
+
   const top = pane.getBoundingClientRect().top;
   let best = state?.chunks[0]?.offset ?? 0;
 
-  for (const section of pane.querySelectorAll<HTMLElement>('[id^="ris-sec-"]')) {
+  for (const section of sections) {
     if (section.getBoundingClientRect().top - top > 0) break;
     best = Number(section.id.slice('ris-sec-'.length));
   }
