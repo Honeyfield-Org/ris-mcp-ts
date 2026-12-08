@@ -138,6 +138,100 @@ describe('SSRF protection on ris_dokument', () => {
 });
 
 // =============================================================================
+// 1a. Allowed OGD RIS Domain (issue #124)
+// =============================================================================
+
+describe('Allowed ogd.ris.bka.gv.at domain on ris_dokument (issue #124)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('should allow direct fetch from ogd.ris.bka.gv.at', async () => {
+    const ogdUrl = 'https://ogd.ris.bka.gv.at/Dokumente/Bundesnormen/NOR40035992/NOR40035992.html';
+    const mockFetch = vi.fn(() =>
+      Promise.resolve({
+        ok: true,
+        text: () => Promise.resolve('<html><body><p>Paragraph 1 OGD Testinhalt</p></body></html>'),
+      }),
+    );
+    vi.stubGlobal('fetch', mockFetch);
+
+    const result = await client.callTool({
+      name: 'ris_dokument',
+      arguments: { url: ogdUrl },
+    });
+
+    expect(result.isError).toBeFalsy();
+    const text = getResponseText(result);
+    expect(text).toContain('Paragraph 1 OGD Testinhalt');
+    expect(mockFetch).toHaveBeenCalledWith(ogdUrl, expect.anything());
+  });
+
+  it('should allow ogd.ris.bka.gv.at content URL returned by the fallback search API', async () => {
+    const ogdUrl = 'https://ogd.ris.bka.gv.at/Dokumente/Bundesnormen/NOR40035992/NOR40035992.html';
+    const mockFetch = vi.fn((input: string | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+
+      if (url === ogdUrl) {
+        return Promise.resolve({
+          ok: true,
+          text: () => Promise.resolve('<html><body><p>Fallback OGD Volltext</p></body></html>'),
+        });
+      }
+
+      if (url.includes('/Dokumente/')) {
+        return Promise.resolve({
+          ok: false,
+          status: 404,
+          text: () => Promise.resolve('not found'),
+        });
+      }
+
+      if (url.includes('/Bundesrecht')) {
+        const body = {
+          OgdSearchResult: {
+            OgdDocumentResults: {
+              Hits: { '#text': '1', '@pageNumber': '1', '@pageSize': '10' },
+              OgdDocumentReference: {
+                Data: {
+                  Metadaten: { Technisch: { ID: 'NOR40035992', Applikation: 'BrKons' } },
+                  Dokumentliste: {
+                    ContentReference: {
+                      ContentType: 'MainDocument',
+                      Urls: {
+                        ContentUrl: [{ DataType: 'Html', Url: ogdUrl }],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        };
+        return Promise.resolve({ ok: true, text: () => Promise.resolve(JSON.stringify(body)) });
+      }
+
+      return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('unexpected') });
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const result = await client.callTool({
+      name: 'ris_dokument',
+      arguments: { dokumentnummer: 'NOR40035992' },
+    });
+
+    expect(result.isError).toBeFalsy();
+    const text = getResponseText(result);
+    expect(text).toContain('Fallback OGD Volltext');
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringContaining('/Bundesrecht'),
+      expect.anything(),
+    );
+    expect(mockFetch).toHaveBeenCalledWith(ogdUrl, expect.anything());
+  });
+});
+
+// =============================================================================
 // 1b. SSRF Protection on Search-Derived Content URL (N6)
 // =============================================================================
 

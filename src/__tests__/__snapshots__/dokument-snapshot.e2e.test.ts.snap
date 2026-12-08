@@ -5,7 +5,7 @@ exports[`ris_dokument response identity > should freeze the error response for a
   {
     "text": "**Fehler:** Die angegebene URL ist nicht erlaubt.
 
-Nur HTTPS-URLs zu offiziellen RIS-Domains sind zulaessig (data.bka.gv.at, www.ris.bka.gv.at, ris.bka.gv.at).",
+Nur HTTPS-URLs zu offiziellen RIS-Domains sind zulaessig (data.bka.gv.at, www.ris.bka.gv.at, ris.bka.gv.at, ogd.ris.bka.gv.at).",
     "type": "text",
   },
 ]

@@ -116,7 +116,12 @@ function isTransientError(error: unknown): boolean {
 /**
  * Allowed hostnames for document content fetching (SSRF protection).
  */
-const ALLOWED_DOCUMENT_HOSTNAMES = ['data.bka.gv.at', 'www.ris.bka.gv.at', 'ris.bka.gv.at'];
+export const ALLOWED_DOCUMENT_HOSTNAMES: readonly string[] = Object.freeze([
+  'data.bka.gv.at',
+  'www.ris.bka.gv.at',
+  'ris.bka.gv.at',
+  'ogd.ris.bka.gv.at',
+]);
 
 /**
  * Validate that a URL points to an allowed RIS domain (HTTPS only).

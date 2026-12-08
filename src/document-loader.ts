@@ -14,6 +14,7 @@
  */
 
 import {
+  ALLOWED_DOCUMENT_HOSTNAMES,
   getDocumentByNumber,
   getDocumentContent,
   getDocumentRoute,
@@ -70,14 +71,15 @@ export async function loadDocument(
     };
   }
 
+  const allowedDomainsList = ALLOWED_DOCUMENT_HOSTNAMES.join(', ');
+
   // SSRF protection: validate user-supplied URLs against domain allowlist
   if (inputUrl && !isAllowedUrl(inputUrl)) {
     return {
       success: false,
       error:
         '**Fehler:** Die angegebene URL ist nicht erlaubt.\n\n' +
-        'Nur HTTPS-URLs zu offiziellen RIS-Domains sind zulaessig ' +
-        '(data.bka.gv.at, www.ris.bka.gv.at, ris.bka.gv.at).',
+        `Nur HTTPS-URLs zu offiziellen RIS-Domains sind zulaessig (${allowedDomainsList}).`,
     };
   }
 
@@ -187,8 +189,7 @@ export async function loadDocument(
           success: false,
           error:
             '**Fehler:** Die Inhalts-URL des Dokuments ist nicht erlaubt.\n\n' +
-            'Nur HTTPS-URLs zu offiziellen RIS-Domains sind zulaessig ' +
-            '(data.bka.gv.at, www.ris.bka.gv.at, ris.bka.gv.at).',
+            `Nur HTTPS-URLs zu offiziellen RIS-Domains sind zulaessig (${allowedDomainsList}).`,
         };
       }
 
