@@ -172,7 +172,14 @@ describe('Allowed ogd.ris.bka.gv.at domain on ris_dokument (issue #124)', () => 
     const mockFetch = vi.fn((input: string | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
 
-      if (url.startsWith('https://ris.bka.gv.at/Dokumente/')) {
+      if (url === ogdUrl) {
+        return Promise.resolve({
+          ok: true,
+          text: () => Promise.resolve('<html><body><p>Fallback OGD Volltext</p></body></html>'),
+        });
+      }
+
+      if (url.includes('/Dokumente/')) {
         return Promise.resolve({
           ok: false,
           status: 404,
@@ -204,13 +211,6 @@ describe('Allowed ogd.ris.bka.gv.at domain on ris_dokument (issue #124)', () => 
         return Promise.resolve({ ok: true, text: () => Promise.resolve(JSON.stringify(body)) });
       }
 
-      if (url === ogdUrl) {
-        return Promise.resolve({
-          ok: true,
-          text: () => Promise.resolve('<html><body><p>Fallback OGD Volltext</p></body></html>'),
-        });
-      }
-
       return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('unexpected') });
     });
     vi.stubGlobal('fetch', mockFetch);
@@ -223,6 +223,10 @@ describe('Allowed ogd.ris.bka.gv.at domain on ris_dokument (issue #124)', () => 
     expect(result.isError).toBeFalsy();
     const text = getResponseText(result);
     expect(text).toContain('Fallback OGD Volltext');
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringContaining('/Bundesrecht'),
+      expect.anything(),
+    );
     expect(mockFetch).toHaveBeenCalledWith(ogdUrl, expect.anything());
   });
 });
