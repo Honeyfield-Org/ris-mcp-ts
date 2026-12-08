@@ -444,6 +444,20 @@ export function renderNotice(container: HTMLElement, node: HTMLElement): void {
   container.replaceChildren(node);
 }
 
+/** The rail can omit short headings. Keep the last listed entry at or before the anchor. */
+export function markCurrentSection(container: HTMLElement, offset: number): void {
+  let current: HTMLElement | undefined;
+  for (const jump of container.querySelectorAll<HTMLElement>('.ris-outline-jump')) {
+    if (Number(jump.dataset.offset) > offset) break;
+    current = jump;
+  }
+
+  const previous = container.querySelector('.ris-outline-jump[aria-current]');
+  if (previous === current) return;
+  previous?.removeAttribute('aria-current');
+  current?.setAttribute('aria-current', 'true');
+}
+
 /**
  * Scroll a section into view and move focus to it.
  *
@@ -458,10 +472,7 @@ export function focusAfterJump(container: HTMLElement, offset: number): boolean 
   target.scrollIntoView?.({ block: 'start' });
   target.focus?.();
 
-  for (const jump of container.querySelectorAll<HTMLElement>('.ris-outline-jump')) {
-    if (jump.dataset.offset === String(offset)) jump.setAttribute('aria-current', 'true');
-    else jump.removeAttribute('aria-current');
-  }
+  markCurrentSection(container, offset);
 
   return true;
 }

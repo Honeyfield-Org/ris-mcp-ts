@@ -22,6 +22,7 @@ import { COPY } from './copy.js';
 import {
   focusAfterJump,
   interpretPayload,
+  markCurrentSection,
   renderDocument,
   renderNotice,
   viewportHeight,
@@ -52,6 +53,7 @@ const CHUNK_TOOL = 'ris_dokument_abschnitt';
  * hide 10-15 seconds of host-call latency at reading pace (#93).
  */
 const PREFETCH_MARGIN = '2000px 0px';
+const PREFETCH_ANNOUNCEMENT_DELAY_MS = 1000;
 
 /** How long scrolling settles before the reading position is stored. */
 const ANCHOR_DEBOUNCE_MS = 500;
@@ -68,6 +70,7 @@ function byId(id: string): HTMLElement {
 const marker = byId('nojs-marker');
 const view = byId('ris-view');
 const statusArea = byId('ris-status');
+const loadingAnnouncement = byId('ris-loading-announcement');
 
 /** The document on screen, or `null` while there is none. */
 let state: ViewerState | null = null;
@@ -102,6 +105,14 @@ let queuedJump: number | null = null;
 /** Reading position, in characters into the document text. */
 let anchorOffset = 0;
 let anchorTimer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * Where the pane stood right after the viewer scrolled it to a section, or
+ * `null` once the reader has scrolled since. A section too short to reach the
+ * top of the pane — the last one, typically — stays below it after a jump, and
+ * the scroll the jump itself fired must not hand the rail back to the section
+ * before it.
+ */
+let jumpScrollTop: number | null = null;
 /** Fingerprint of the snapshot last handed to the host. */
 let persisted: string | null = null;
 /** Why nothing more can be loaded, re-asserted on every later render. */
@@ -166,8 +177,12 @@ function render(): void {
   observeSentinel();
 
   if (pendingAnchor !== null && focusAfterJump(view, pendingAnchor)) {
-    anchorOffset = pendingAnchor;
+    landedOn(pendingAnchor);
     pendingAnchor = null;
+  } else if (pendingLabel === null) {
+    // While a label waits to be relocated, `anchorOffset` is measured against
+    // an outline that no longer exists, so it would mark a stranger's entry.
+    markCurrentSection(view, anchorOffset);
   }
 
   persist();
@@ -228,7 +243,7 @@ async function toggleFullscreen(): Promise<void> {
  */
 function jumpTo(offset: number): void {
   if (focusAfterJump(view, offset)) {
-    anchorOffset = offset;
+    landedOn(offset);
     persist();
     return;
   }
@@ -238,6 +253,9 @@ function jumpTo(offset: number): void {
   // would leave the reader pressing a button that does nothing.
   if (pending) {
     queuedJump = offset;
+    if (loadingAnnouncement.textContent !== COPY.loadingSection) {
+      loadingAnnouncement.textContent = COPY.loadingSection;
+    }
     return;
   }
 
@@ -316,32 +334,52 @@ function adoptChunk(offset: number, chunk: DocumentChunk, key: DocumentKey): boo
  * runs and re-attached afterwards, which is what keeps a burst of intersections
  * during fast scrolling from turning into a burst of tool calls.
  */
-async function loadSection(offset: number, mode: 'append' | 'replace'): Promise<void> {
+async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replace'): Promise<void> {
   const key = currentKey();
   if (!bridge || !key || pending || expired) return;
 
   pending = true;
   stopObserving();
 
-  if (mode === 'replace' && rendered) {
-    rendered.textPane.replaceChildren(createSkeleton(3, COPY.loadingSection));
-  }
-
-  // A targeted insert rather than a state flag: rendering it would mean a
-  // `render()` mid-flight, which re-arms the sentinel the call just disarmed.
-  // It goes beside the sentinel and not inside it, because that one is
-  // `aria-hidden` and would take the announcement down with it.
   let loadingNode: HTMLElement | null = null;
-  if (mode === 'append' && rendered) {
-    loadingNode = document.createElement('div');
-    loadingNode.className = 'ris-doc-loading';
-    loadingNode.setAttribute('role', 'status');
-    loadingNode.textContent = COPY.loadingMore;
-    rendered.textPane.append(loadingNode);
+  /** True once a shifted outline handed everything on to a reload of offset 0. */
+  let handedOff = false;
+  let announcementTimer: ReturnType<typeof setTimeout> | undefined;
+  if (rendered) {
+    const label = mode === 'replace' ? COPY.loadingSection : COPY.loadingMore;
+    if (mode === 'replace') {
+      loadingNode = createSkeleton(3, label);
+      loadingNode.setAttribute('aria-hidden', 'true');
+      rendered.textPane.replaceChildren(loadingNode);
+    } else {
+      loadingNode = document.createElement('div');
+      loadingNode.className = 'ris-doc-loading';
+      loadingNode.textContent = label;
+      loadingNode.setAttribute('aria-hidden', 'true');
+      rendered.textPane.append(loadingNode);
+    }
+    if (mode === 'prefetch') {
+      // The eager call only swaps the provisional mount text for its canonical
+      // copy: nothing new arrives for the reader, so nothing is announced.
+      if (!state?.provisional) {
+        announcementTimer = setTimeout(() => {
+          if (queuedJump === null) loadingAnnouncement.textContent = label;
+        }, PREFETCH_ANNOUNCEMENT_DELAY_MS);
+      }
+    } else if (loadingAnnouncement.textContent !== label) {
+      // A jump queued behind another call already announced itself when it was
+      // clicked; writing the same words again would announce them twice.
+      loadingAnnouncement.textContent = label;
+    }
   }
 
   try {
-    const payload = await bridge.callTool({ name: CHUNK_TOOL, arguments: { ...key, offset } });
+    let payload: ToolPayload;
+    try {
+      payload = await bridge.callTool({ name: CHUNK_TOOL, arguments: { ...key, offset } });
+    } finally {
+      clearTimeout(announcementTimer);
+    }
     const outcome = interpretPayload(payload, 'section');
 
     if (outcome.kind === 'chunk') {
@@ -350,19 +388,35 @@ async function loadSection(offset: number, mode: 'append' | 'replace'): Promise<
       clearStatus();
 
       // Only a fresh outline can say where a remembered section sits now, and
-      // that arrives with the opening section alone.
+      // that arrives with the opening section alone. Every position still held —
+      // a jump waiting, a jump loading, the reading position — is measured
+      // against the outline just replaced; the one the reader asked for last
+      // survives as its heading, and none of them as an offset.
       if (shifted && offset !== 0) {
-        pendingLabel ??= anchorLabelFor(priorOutline, anchorOffset);
+        const wanted = queuedJump ?? pendingAnchor ?? anchorOffset;
+        pendingLabel = anchorLabelFor(priorOutline, wanted) ?? pendingLabel;
+        queuedJump = null;
+        pendingAnchor = null;
+        // Until the label is placed again, the top of the document is the only
+        // position that means the same in both measures — and the only one a
+        // re-layout or a snapshot taken meanwhile may pick up.
+        anchorOffset = 0;
         render();
+        // The reload owns the call slot, the queue and the announcement from here.
+        handedOff = true;
         pending = false;
         await loadSection(0, 'replace');
         return;
       }
 
-      if (pendingLabel && state) {
-        const target = relocateAnchor(state.outline, pendingLabel, 0);
+      if (pendingLabel !== null && state) {
+        const target = relocateAnchor(state.outline, pendingLabel, pendingAnchor ?? 0);
         pendingLabel = null;
-        if (target > 0) pendingAnchor = target;
+        pendingAnchor = null;
+        anchorOffset = target;
+        // Replayed as a jump, which loads the section when it is not on screen —
+        // unless the reader has pressed a newer one meanwhile.
+        if (target > 0) queuedJump ??= target;
       }
 
       render();
@@ -371,6 +425,9 @@ async function loadSection(offset: number, mode: 'append' | 'replace'): Promise<
 
     if (outcome.kind === 'notice') {
       pendingAnchor = null;
+      // Nothing arrived to place it in, and left standing it would keep every
+      // later render from marking the rail.
+      pendingLabel = null;
 
       if (state) {
         // One automatic attempt per offset. Re-arming the sentinel here would
@@ -397,17 +454,21 @@ async function loadSection(offset: number, mode: 'append' | 'replace'): Promise<
     if (state) render();
     else showStatus('error', COPY.sessionExpired);
   } finally {
-    pending = false;
-    // Every outcome that puts text on screen re-renders the pane without it;
-    // this covers the ones that leave the pane standing — a failure, an evicted
-    // session — where a label promising a section would outlive the section.
-    loadingNode?.remove();
+    if (!handedOff) {
+      pending = false;
+      // Every outcome that puts text on screen re-renders the pane without it;
+      // this covers the ones that leave the pane standing — a failure, an evicted
+      // session — where a label promising a section would outlive the section.
+      loadingNode?.remove();
 
-    // A jump the reader pressed while this call ran, now that the section it
-    // waited for is on screen — which may even be the one it wanted.
-    const queued = queuedJump;
-    queuedJump = null;
-    if (queued !== null && !expired) jumpTo(queued);
+      // A jump the reader pressed while this call ran, now that the section it
+      // waited for is on screen — which may even be the one it wanted. Its
+      // announcement is still standing, so a load it starts does not repeat it.
+      const queued = queuedJump;
+      queuedJump = null;
+      if (queued !== null && !expired) jumpTo(queued);
+      if (!pending) loadingAnnouncement.textContent = '';
+    }
   }
 }
 
@@ -425,7 +486,7 @@ async function loadSection(offset: number, mode: 'append' | 'replace'): Promise<
  */
 function eagerFirstSection(): void {
   if (!state?.provisional || pending || expired) return;
-  void loadSection(0, 'append');
+  void loadSection(0, 'prefetch');
 }
 
 // =============================================================================
@@ -456,7 +517,7 @@ function observeSentinel(): void {
 
   observer = new IntersectionObserver(
     (entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) void loadSection(offset, 'append');
+      if (entries.some((entry) => entry.isIntersecting)) void loadSection(offset, 'prefetch');
     },
     { root, rootMargin: PREFETCH_MARGIN },
   );
@@ -477,10 +538,17 @@ function visibleAnchor(): number {
   const pane = rendered?.textPane;
   if (!pane) return anchorOffset;
 
-  const top = pane.getBoundingClientRect().top;
-  let best = state?.chunks[0]?.offset ?? 0;
+  // A skeleton standing in for a section being loaded holds no position at all,
+  // and the scroll its swap causes must not move the reader to the first one.
+  const sections = pane.querySelectorAll<HTMLElement>('[id^="ris-sec-"]');
+  if (sections.length === 0) return anchorOffset;
 
-  for (const section of pane.querySelectorAll<HTMLElement>('[id^="ris-sec-"]')) {
+  const top = pane.getBoundingClientRect().top;
+  // Chunks are held in arrival order, which a shifted reload puts out of order.
+  const loaded = state?.chunks.map((chunk) => chunk.offset) ?? [];
+  let best = loaded.length > 0 ? Math.min(...loaded) : 0;
+
+  for (const section of sections) {
     if (section.getBoundingClientRect().top - top > 0) break;
     best = Number(section.id.slice('ris-sec-'.length));
   }
@@ -488,13 +556,24 @@ function visibleAnchor(): number {
   return best;
 }
 
+/** The viewer scrolled to `offset` itself: that section is the reading position. */
+function landedOn(offset: number): void {
+  anchorOffset = offset;
+  jumpScrollTop = rendered?.textPane.scrollTop ?? null;
+}
+
 function onScroll(): void {
   clearTimeout(anchorTimer);
   anchorTimer = setTimeout(() => {
+    // The pane has not moved since a jump put it there: the scroll was ours.
+    if (rendered?.textPane.scrollTop === jumpScrollTop) return;
+    jumpScrollTop = null;
+
     const next = visibleAnchor();
     if (next === anchorOffset) return;
 
     anchorOffset = next;
+    markCurrentSection(view, next);
     persist();
   }, ANCHOR_DEBOUNCE_MS);
 }

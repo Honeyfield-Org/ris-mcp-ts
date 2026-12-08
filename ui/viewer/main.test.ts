@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BIG_DOKUMENTNUMMER,
   BIG_OUTLINE,
+  BIG_TOTAL,
   bigChunk,
   DECISION_OUTLINE,
   documentResult,
@@ -298,7 +299,7 @@ function nonsense(): ToolPayload {
 
 beforeEach(() => {
   document.body.innerHTML =
-    '<p id="nojs-marker"></p><main id="ris-view"></main><div id="ris-status"></div>';
+    '<p id="nojs-marker"></p><main id="ris-view"></main><div id="ris-status"></div><div id="ris-loading-announcement" role="status"></div>';
   observers.length = 0;
   vi.stubGlobal('IntersectionObserver', TestIntersectionObserver);
 
@@ -319,6 +320,7 @@ beforeEach(() => {
 afterEach(() => {
   delete (globalThis as Record<string, unknown>).openai;
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -706,8 +708,10 @@ describe('loading further sections', () => {
     expect(text()).toContain('Zweiter Abschnitt.');
   });
 
-  it('says at the foot of the text that a section is on its way', async () => {
+  it('shows prefetch immediately and announces it only after one second', async () => {
     await openDocument();
+    vi.useFakeTimers();
+    const region = document.getElementById('ris-loading-announcement');
     const finish = answersWhenTold();
 
     await scrollToEnd();
@@ -716,9 +720,11 @@ describe('loading further sections', () => {
     // reader is still several screens away when the call starts and nothing on
     // screen would otherwise say that more is coming.
     expect(loadingLabel()?.textContent).toBe(COPY.loadingMore);
-    // Announced rather than hidden — it sits beside the sentinel, which is
-    // `aria-hidden` and would swallow it.
-    expect(loadingLabel()?.getAttribute('role')).toBe('status');
+    expect(loadingLabel()?.getAttribute('aria-hidden')).toBe('true');
+    vi.advanceTimersByTime(999);
+    expect(region?.textContent).toBe('');
+    vi.advanceTimersByTime(1);
+    expect(region?.textContent).toBe(COPY.loadingMore);
     // A targeted insert, not a re-render: re-rendering here would re-arm the
     // observer this very call disarmed, and one section at a time would go.
     expect(liveObservers()).toHaveLength(0);
@@ -726,17 +732,34 @@ describe('loading further sections', () => {
     await finish(section({ text: 'Zweiter Abschnitt.', next_offset: null, outline: undefined }));
 
     expect(loadingLabel()).toBeNull();
+    expect(document.getElementById('ris-loading-announcement')).toBe(region);
+    expect(region?.textContent).toBe('');
     expect(text()).toContain('Zweiter Abschnitt.');
   });
 
-  it('takes the label away again when the section fails', async () => {
+  it('keeps a quick successful prefetch silent', async () => {
     await openDocument();
+    vi.useFakeTimers();
+    const region = document.getElementById('ris-loading-announcement');
+    const finish = answersWhenTold();
+    await scrollToEnd();
+    expect(region?.textContent).toBe('');
+    await finish(section({ next_offset: null }));
+    vi.advanceTimersByTime(1000);
+    expect(region?.textContent).toBe('');
+  });
+
+  it('cancels the announcement when the section fails quickly', async () => {
+    await openDocument();
+    vi.useFakeTimers();
     const finish = answersWhenTold();
 
     await scrollToEnd();
     expect(loadingLabel()?.textContent).toBe(COPY.loadingMore);
 
     await finish(nonsense());
+    vi.advanceTimersByTime(1000);
+    expect(document.getElementById('ris-loading-announcement')?.textContent).toBe('');
 
     // The failure semantics are the existing ones — a notice under the text and
     // the gap marker as the way back. What must not survive is a label that
@@ -744,6 +767,34 @@ describe('loading further sections', () => {
     expect(loadingLabel()).toBeNull();
     expect(noticeTitle()).toBe(COPY.invalidPayloadTitle);
     expect(view().querySelector('.ris-doc-gap button')).not.toBeNull();
+  });
+
+  it('keeps the eager opening-section call silent however long it takes', async () => {
+    vi.useFakeTimers();
+    const region = document.getElementById('ris-loading-announcement');
+    const writes: string[] = [];
+    new MutationObserver(() => {
+      if (region?.textContent) writes.push(region.textContent);
+    }).observe(region as HTMLElement, { childList: true, characterData: true, subtree: true });
+    const finish = answersWhenTold();
+
+    await mount();
+    deliver(structuredPayload());
+    await connect();
+
+    // The call the mount makes by itself, for the canonical copy of text that is
+    // already on screen: the reader asked for nothing and nothing new arrives,
+    // so there is nothing to announce — not after one second, not ever.
+    expect(calls()).toEqual([
+      { name: 'ris_dokument_abschnitt', arguments: { dokumentnummer: 'BVWGT_1', offset: 0 } },
+    ]);
+    vi.advanceTimersByTime(1500);
+    await settle();
+    expect(region?.textContent).toBe('');
+
+    await finish(section());
+    expect(writes).toEqual([]);
+    expect(region?.textContent).toBe('');
   });
 
   it('asks for one section at a time, however often the reader presses', async () => {
@@ -757,6 +808,7 @@ describe('loading further sections', () => {
 
     gap()?.click();
     await settle();
+    expect(document.getElementById('ris-loading-announcement')?.textContent).toBe(COPY.loadingMore);
     expect(calls()).toHaveLength(3);
 
     // A second press while the first request is still open. Only the in-flight
@@ -791,13 +843,14 @@ describe('jumping while a section is loading', () => {
     outline: GAZETTE_OUTLINE,
   };
 
-  it('runs the jump the reader pressed once the call in flight settles', async () => {
+  it('announces a queued jump immediately and runs it when the prefetch settles', async () => {
     await mount();
     deliverInput?.({ dokumentnummer: 'NOR1' });
     deliver(emptyPayload());
     answersWith(section(railed));
     await connect();
 
+    vi.useFakeTimers();
     const finish = answersWhenTold();
     await scrollToEnd();
 
@@ -806,6 +859,10 @@ describe('jumping while a section is loading', () => {
     // when an unrelated section arrives later.
     view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump')[3].click();
     await settle();
+    const region = document.getElementById('ris-loading-announcement');
+    expect(region?.textContent).toBe(COPY.loadingSection);
+    vi.advanceTimersByTime(1000);
+    expect(region?.textContent).toBe(COPY.loadingSection);
     expect(calls()).toHaveLength(2);
 
     await finish(section({ ...railed, text: 'Nachgeladen.', next_offset: null }));
@@ -1319,5 +1376,316 @@ describe('a geometry change while reading', () => {
 
     expect(currentJumpLabel()).toBe(BIG_OUTLINE[5].label);
     expect(document.activeElement?.id).toBe(`ris-sec-${BIG_OUTLINE[5].offset}`);
+  });
+
+  it('marks no rail entry while a shifted document reloads its opening section', async () => {
+    await openBigDocument();
+
+    // A reading position inside the loaded text, so the stale offset points past
+    // more than one entry of any outline that replaces this one.
+    view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump')[2].click();
+    await settle();
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+
+    // The section the reader jumps to measures differently from the document on
+    // screen, so the viewer reloads the opening section for a fresh outline. That
+    // reload is held open: the rail drawn in between must not mark an entry by an
+    // offset measured against the outline it is replacing.
+    const shifted = bigSection(BIG_OUTLINE[5].offset);
+    // The section carries an outline in the new measure as well — the server
+    // sends one with the opening section only, but the viewer must not depend on
+    // that to keep a stale offset off the rail.
+    shifted.structuredContent = {
+      ...bigChunk(BIG_OUTLINE[5].offset),
+      total_length: BIG_TOTAL + 4567,
+      outline: BIG_OUTLINE.map((entry) => ({ ...entry, offset: entry.offset + 4567 })),
+    };
+    let release: (payload: ToolPayload) => void = () => undefined;
+    (bridge.callTool as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(shifted)
+      .mockReturnValueOnce(
+        new Promise<ToolPayload>((resolve) => {
+          release = resolve;
+        }),
+      );
+
+    view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump')[5].click();
+    await settle();
+
+    expect(calls().at(-1)).toEqual({
+      name: 'ris_dokument_abschnitt',
+      arguments: { dokumentnummer: BIG_DOKUMENTNUMMER, offset: 0 },
+    });
+    expect(currentJumpLabel()).toBeUndefined();
+
+    release(bigSection(0));
+    await settle();
+  });
+
+  // ---------------------------------------------------------------------------
+  // A document that measures differently from the one on screen
+  // ---------------------------------------------------------------------------
+
+  /** How far the refetched text sits from the one on screen. */
+  const SHIFT = 4567;
+  /** The same document behind a longer metadata header: every offset moves by SHIFT. */
+  const SHIFTED_TEXT = `${'x'.repeat(SHIFT - 1)}\n${[0, 25_000, 50_000, 75_000]
+    .map((offset) => bigChunk(offset).text)
+    .join('')}`;
+  const SHIFTED_TOTAL = SHIFTED_TEXT.length;
+  const SHIFTED_OUTLINE = BIG_OUTLINE.map((entry) => ({ ...entry, offset: entry.offset + SHIFT }));
+
+  /** One section of the shifted document; the outline rides along at offset 0 only. */
+  function shiftedSection(offset: number, outline = SHIFTED_OUTLINE): ToolPayload {
+    const end = Math.min(offset + 25_000, SHIFTED_TOTAL);
+    const chunk: DocumentChunk = {
+      dokumentnummer: BIG_DOKUMENTNUMMER,
+      text: SHIFTED_TEXT.slice(offset, end),
+      total_length: SHIFTED_TOTAL,
+      next_offset: end < SHIFTED_TOTAL ? end : null,
+      ...(offset === 0 ? { outline } : {}),
+    };
+    return { structuredContent: chunk, source: 'toolresult', text: '', isError: false };
+  }
+
+  /** From here on the server answers every call from the shifted document. */
+  function answersShifted(outline = SHIFTED_OUTLINE): void {
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockImplementation(
+      async (call: { arguments: { offset: number } }) =>
+        shiftedSection(call.arguments.offset, outline),
+    );
+  }
+
+  function callOffsets(): number[] {
+    return calls().map((call) => (call as { arguments: { offset: number } }).arguments.offset);
+  }
+
+  function jumps(): NodeListOf<HTMLButtonElement> {
+    return view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump');
+  }
+
+  it('marks no entry by a stale offset when the remembered heading is gone after a shift', async () => {
+    await openBigDocument();
+
+    jumps()[2].click();
+    await settle();
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+
+    // The refetched document no longer carries the heading the reader was in,
+    // so the label remembered across the shift finds nothing to relocate to.
+    const renamed = SHIFTED_OUTLINE.map((entry, index) =>
+      index === 2 ? { ...entry, label: 'Abschnitt 3 — Umbenannt' } : entry,
+    );
+    answersShifted(renamed);
+
+    // A prefetch, not a click: the only position in play is the reading one.
+    await scrollToEnd();
+    await settle();
+
+    expect(callOffsets()).toEqual([0, 25_000, 0]);
+    // The old reading offset, 20000, read against the new outline, lands in the
+    // entry before it — Abschnitt 2 at 14567 — which is a section the reader was
+    // never in. Nothing, or the top of the document, is what the viewer knows.
+    expect(currentJumpLabel()).not.toBe(BIG_OUTLINE[1].label);
+    expect([undefined, BIG_OUTLINE[0].label]).toContain(currentJumpLabel());
+  });
+
+  it('announces a rail click once when its answer shifts the document', async () => {
+    await openBigDocument();
+
+    const region = document.getElementById('ris-loading-announcement') as HTMLElement;
+    const writes: string[] = [];
+    new MutationObserver(() => {
+      if (region.textContent) writes.push(region.textContent);
+    }).observe(region, { childList: true, characterData: true, subtree: true });
+
+    answersShifted();
+    jumps()[5].click();
+    await settle();
+    await settle();
+
+    // The click, its shifted answer and the reload of the opening section that
+    // answer forces: one load as far as the reader is concerned.
+    expect(callOffsets()).toEqual([0, 50_000, 0]);
+    expect(writes).toEqual(['Abschnitt wird geladen …']);
+    expect(region.textContent).toBe('');
+  });
+
+  it('lands a rail click on the clicked heading when its answer shifts the document', async () => {
+    await openBigDocument();
+
+    jumps()[2].click();
+    await settle();
+
+    answersShifted();
+    jumps()[5].click();
+    await settle();
+    await settle();
+
+    // The click's own answer already holds the clicked heading in the new
+    // measure (50000 + 4567 lies inside 50000…75000), so nothing past the
+    // reload of the opening section needs fetching.
+    expect(callOffsets().slice(0, 3)).toEqual([0, 50_000, 0]);
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[5].label);
+    expect(document.activeElement?.id).toBe(`ris-sec-${SHIFTED_OUTLINE[5].offset}`);
+  });
+
+  it('replays a queued rail click at its new offset when the load before it shifts the document', async () => {
+    await openBigDocument();
+
+    // A prefetch held open, so the click below is queued behind it.
+    let release: (payload: ToolPayload) => void = () => undefined;
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockReturnValueOnce(
+      new Promise<ToolPayload>((resolve) => {
+        release = resolve;
+      }),
+    );
+    await scrollToEnd();
+    expect(callOffsets()).toEqual([0, 25_000]);
+
+    jumps()[7].click();
+    await settle();
+    expect(callOffsets()).toEqual([0, 25_000]);
+
+    answersShifted();
+    release(shiftedSection(25_000));
+    await settle();
+    await settle();
+    await settle();
+
+    // The prefetch's answer shifts the document; the opening section is
+    // reloaded for the new outline, and only then is the queued click replayed —
+    // at the clicked heading's offset in the new measure, not the old one.
+    expect(callOffsets()).toEqual([0, 25_000, 0, SHIFTED_OUTLINE[7].offset]);
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[7].label);
+    expect(document.activeElement?.id).toBe(`ris-sec-${SHIFTED_OUTLINE[7].offset}`);
+  });
+
+  /**
+   * From here on the server answers from the shifted document, holding the first
+   * reload of the opening section open until the returned function is called.
+   */
+  function answersShiftedHoldingOpening(outline = SHIFTED_OUTLINE): () => Promise<void> {
+    let release: () => void = () => undefined;
+    const opening = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held = false;
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockImplementation(
+      async (call: { arguments: { offset: number } }) => {
+        if (call.arguments.offset === 0 && !held) {
+          held = true;
+          await opening;
+        }
+        return shiftedSection(call.arguments.offset, outline);
+      },
+    );
+    return async () => {
+      release();
+      await settle();
+      await settle();
+    };
+  }
+
+  it('drops the old reading offset when the host re-lays the widget out during a shifted reload', async () => {
+    await openBigDocument();
+
+    jumps()[2].click();
+    await settle();
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+
+    // The heading the reader was in is gone from the refetched document, so the
+    // label remembered across the shift will find nothing to relocate to.
+    const renamed = SHIFTED_OUTLINE.map((entry, index) =>
+      index === 2 ? { ...entry, label: 'Abschnitt 3 — Umbenannt' } : entry,
+    );
+    const releaseOpening = answersShiftedHoldingOpening(renamed);
+
+    await scrollToEnd();
+    await settle();
+    expect(callOffsets()).toEqual([0, 25_000, 0]);
+
+    // The host resizes the widget while the opening section is still reloading.
+    // The reading position it asks the viewer to keep is 20000 — an offset in
+    // the measure the shift just invalidated.
+    deliverContext?.({ containerDimensions: { height: 900, width: 1200 } });
+
+    await releaseOpening();
+
+    // 20000 means nothing in the new measure: no section is fetched for it, no
+    // section is focused at it, and the entry before it in the new outline —
+    // Abschnitt 2 at 14567, a section the reader was never in — is not marked.
+    expect(callOffsets()).toEqual([0, 25_000, 0]);
+    expect(document.activeElement?.id).not.toBe('ris-sec-20000');
+    expect(currentJumpLabel()).not.toBe(BIG_OUTLINE[1].label);
+    expect([undefined, BIG_OUTLINE[0].label]).toContain(currentJumpLabel());
+  });
+
+  it('stores no old-measure offset without its heading while a shifted document reloads', async () => {
+    const setWidgetState = vi.fn();
+    hostHolding(null, { setWidgetState });
+    await openBigDocument();
+
+    jumps()[2].click();
+    await settle();
+
+    const releaseOpening = answersShiftedHoldingOpening();
+    await scrollToEnd();
+    await settle();
+    expect(callOffsets()).toEqual([0, 25_000, 0]);
+
+    // The conversation could be closed right now, before the reload settles: the
+    // snapshot written at this moment is what a reopen restores.
+    const stored = setWidgetState.mock.lastCall?.[0] as {
+      privateContent: {
+        risViewer: {
+          payload: { totalLength: number; anchorOffset: number; anchorLabel: string | null };
+        };
+      };
+    };
+    const written = stored.privateContent.risViewer.payload;
+    expect(written.totalLength).toBe(SHIFTED_TOTAL);
+    // A length of the new document beside an offset of the old one, with no
+    // heading to correct it: the reopen would load 20000 in the new measure and
+    // land the reader in a section they were never in. Either the heading travels
+    // with the offset, or the offset is the top of the document.
+    expect(written).toMatchObject(
+      written.anchorLabel === null ? { anchorOffset: 0 } : { anchorLabel: BIG_OUTLINE[2].label },
+    );
+
+    await releaseOpening();
+  });
+
+  it('marks the rail again after a restored section fails to load', async () => {
+    hostHolding({
+      dokumentnummer: BIG_DOKUMENTNUMMER,
+      title: 'Datenschutzgesetz',
+      totalLength: BIG_TOTAL,
+      anchorOffset: BIG_OUTLINE[2].offset,
+      anchorLabel: BIG_OUTLINE[2].label,
+      outline: BIG_OUTLINE,
+    });
+    answersWith(nonsense());
+
+    await mount();
+    deliver(emptyPayload());
+    await connect();
+
+    expect(calls()).toEqual([
+      {
+        name: 'ris_dokument_abschnitt',
+        arguments: { dokumentnummer: BIG_DOKUMENTNUMMER, offset: BIG_OUTLINE[2].offset },
+      },
+    ]);
+    expect(noticeTitle()).toBe(COPY.invalidPayloadTitle);
+    expect(railLabels()).toHaveLength(BIG_OUTLINE.length);
+
+    // Any later render — here the host resizing the widget — draws the rail
+    // again. The section the reader was in is known, so it is marked: a label
+    // still waiting for a relocation that will never come must not keep the
+    // rail blank for good.
+    deliverContext?.({ containerDimensions: { height: 900, width: 1200 } });
+
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
   });
 });

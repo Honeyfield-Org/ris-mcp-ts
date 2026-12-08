@@ -311,6 +311,8 @@ test('a geometry change preserves the reading position by content offset', async
   await expect(widget.locator('.ris-outline-jump')).toHaveCount(10);
   await expect(root).toHaveCSS('height', '420px');
 
+  await textPane.focus();
+
   // Read 200px into section 2 — past its heading, which is what makes the
   // measurement below say something: a pane whose pixel scroll is merely carried
   // over leaves the heading exactly where it is, above the fold.
@@ -323,12 +325,9 @@ test('a geometry change preserves the reading position by content offset', async
   const before = await paneGeometry(textPane, 10_000);
   expect(before.heading).toBeLessThan(-150);
 
-  // The reading position is scroll-debounced (`ANCHOR_DEBOUNCE_MS` = 500 in
-  // main.ts) and there is no host-visible signal when it lands — a snapshot
-  // write is a no-op in a host with no `window.openai`. Pushing the geometry
-  // before the timer fires would find the anchor still at offset 0, so the wait
-  // is the measurement rather than a guess at one.
-  await page.waitForTimeout(900);
+  const current = widget.locator('.ris-outline-jump[aria-current="true"]');
+  await expect(current).toHaveAttribute('data-offset', '10000');
+  await expect(textPane).toBeFocused();
 
   await pushHostContext(page, { containerDimensions: { height: 1100, width: 1400 } });
   // The re-render is synchronous inside the context handler and nothing here
@@ -346,6 +345,18 @@ test('a geometry change preserves the reading position by content offset', async
   // Measured 0 — the bound leaves room for subpixel layout, not for a line.
   expect(after.heading).toBeGreaterThanOrEqual(0);
   expect(after.heading).toBeLessThan(8);
+
+  // A fixed wait rather than a retrying assertion: the re-anchor scrolls the
+  // pane, that scroll is read back 500ms later (ANCHOR_DEBOUNCE_MS), and a
+  // retrying assertion would pass before that timer could move the mark.
+  await page.waitForTimeout(800);
+  await expect(current).toHaveAttribute('data-offset', '10000');
+  await textPane.focus();
+  await textPane.evaluate((pane) => {
+    pane.scrollTop = 0;
+  });
+  await expect(current).toHaveAttribute('data-offset', '0');
+  await expect(textPane).toBeFocused();
 
   // The re-layout is not a reason to fetch anything: the text on screen is the
   // text that was on screen, and the sentinel stayed out of the prefetch margin.
