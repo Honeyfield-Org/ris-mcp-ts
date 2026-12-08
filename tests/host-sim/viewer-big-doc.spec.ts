@@ -346,13 +346,23 @@ test('a rail click during a prefetch announces the section load once', async ({ 
   // Only what the click causes is measured. Whether the prefetch's own delayed
   // label has spoken by now depends on how long the steps above took — it is
   // the prefetch's announcement, legitimately, and not what this spec is about.
-  await announcement.evaluate(() => {
-    (window as unknown as { __announcements: string[] }).__announcements.length = 0;
+  // The recorder is reset from inside the click, in the capture phase ahead of
+  // the widget's own handler: reset and click share one task, so the prefetch's
+  // one-second timer cannot slip in between them however slow the machine.
+  const target = widget.locator('.ris-outline-jump[data-offset="70000"]');
+  await target.evaluate((button) => {
+    button.ownerDocument.addEventListener(
+      'click',
+      () => {
+        (window as unknown as { __announcements: string[] }).__announcements.length = 0;
+      },
+      { capture: true, once: true },
+    );
   });
 
   // The click lands while the prefetch is in flight: it is queued, announced at
   // once, and fetched after the prefetch settles.
-  await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
+  await target.click();
   // The prefetch is held for 4s and the section behind it takes another second.
   await expect(widget.locator('#ris-sec-70000')).toBeAttached({ timeout: 10_000 });
 
@@ -413,4 +423,68 @@ test('a rail click into an unloaded section keeps the current entry while the se
   await expect(current).toHaveAttribute('data-offset', '70000');
 
   expect(await callOffsets(page)).toEqual([0, 70_000]);
+});
+
+test('scrolling back above the first heading after a shift marks no entry further down', async ({
+  page,
+}) => {
+  // The same document behind a metadata header 4567 characters longer: every
+  // offset moves by that much, and the opening section now starts with text
+  // that sits above the first heading.
+  const shift = 4_567;
+  const shiftedText = `${'x'.repeat(shift - 1)}\n${[0, 25_000, 50_000, 75_000]
+    .map((offset) => bigChunk(offset).text)
+    .join('')}`;
+  const shiftedOutline = BIG_OUTLINE.map((entry) => ({ ...entry, offset: entry.offset + shift }));
+  const shiftedSection = (offset: number): DocumentChunk => {
+    const end = Math.min(offset + 25_000, shiftedText.length);
+    return {
+      dokumentnummer: BIG_DOKUMENTNUMMER,
+      text: shiftedText.slice(offset, end),
+      total_length: shiftedText.length,
+      next_offset: end < shiftedText.length ? end : null,
+      ...(offset === 0 ? { outline: shiftedOutline } : {}),
+    };
+  };
+
+  await page.goto('about:blank');
+  await page.evaluate(installHostSim, {
+    widgetHtml: VIEWER_HTML,
+    mountResult: BIG_MOUNT_RESULT,
+    // The eager offset-0 call; the click's answer, which measures differently
+    // from the document on screen; and the opening section reloaded for the
+    // outline in the new measure. The clicked heading lands inside the click's
+    // own answer, so nothing further is fetched.
+    callAnswers: [
+      { result: sectionResult(bigChunk(0)) },
+      { result: sectionResult(shiftedSection(50_000)) },
+      { result: sectionResult(shiftedSection(0)) },
+    ],
+  });
+
+  const widget = page.frameLocator('iframe');
+  const textPane = widget.locator('.ris-doc-text');
+  const current = widget.locator('.ris-outline-jump[aria-current="true"]');
+  await expect(widget.locator('.ris-outline-jump')).toHaveCount(10);
+
+  await widget.locator('.ris-outline-jump[data-offset="50000"]').click();
+  // Arrival in the new measure: the clicked heading, relocated by its label.
+  await expect(current).toHaveAttribute('data-offset', String(50_000 + shift));
+  expect(await callOffsets(page)).toEqual([0, 50_000, 0]);
+
+  // Back to the very top, above the first heading — the metadata the shift put
+  // in front of it. The sections now on screen arrived click first, opening
+  // section second, so "the first loaded section" is not the top of the text.
+  await textPane.evaluate((pane) => {
+    pane.scrollTop = 0;
+  });
+
+  // A fixed wait rather than a retrying assertion: the scroll is read back 500ms
+  // later (ANCHOR_DEBOUNCE_MS), and a retrying assertion could pass before that.
+  await page.waitForTimeout(800);
+  // Nothing above the first heading belongs to a section: no entry is current —
+  // least of all one five sections down.
+  expect(
+    await current.evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.offset)),
+  ).toEqual([]);
 });

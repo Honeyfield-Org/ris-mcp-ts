@@ -359,9 +359,13 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
       rendered.textPane.append(loadingNode);
     }
     if (mode === 'prefetch') {
-      announcementTimer = setTimeout(() => {
-        if (queuedJump === null) loadingAnnouncement.textContent = label;
-      }, PREFETCH_ANNOUNCEMENT_DELAY_MS);
+      // The eager call only swaps the provisional mount text for its canonical
+      // copy: nothing new arrives for the reader, so nothing is announced.
+      if (!state?.provisional) {
+        announcementTimer = setTimeout(() => {
+          if (queuedJump === null) loadingAnnouncement.textContent = label;
+        }, PREFETCH_ANNOUNCEMENT_DELAY_MS);
+      }
     } else if (loadingAnnouncement.textContent !== label) {
       // A jump queued behind another call already announced itself when it was
       // clicked; writing the same words again would announce them twice.
@@ -393,8 +397,10 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
         pendingLabel = anchorLabelFor(priorOutline, wanted) ?? pendingLabel;
         queuedJump = null;
         pendingAnchor = null;
-        // No heading at or above it: the reader wanted the top of the document.
-        if (pendingLabel === null) anchorOffset = 0;
+        // Until the label is placed again, the top of the document is the only
+        // position that means the same in both measures — and the only one a
+        // re-layout or a snapshot taken meanwhile may pick up.
+        anchorOffset = 0;
         render();
         // The reload owns the call slot, the queue and the announcement from here.
         handedOff = true;
@@ -419,6 +425,9 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
 
     if (outcome.kind === 'notice') {
       pendingAnchor = null;
+      // Nothing arrived to place it in, and left standing it would keep every
+      // later render from marking the rail.
+      pendingLabel = null;
 
       if (state) {
         // One automatic attempt per offset. Re-arming the sentinel here would
@@ -535,7 +544,9 @@ function visibleAnchor(): number {
   if (sections.length === 0) return anchorOffset;
 
   const top = pane.getBoundingClientRect().top;
-  let best = state?.chunks[0]?.offset ?? 0;
+  // Chunks are held in arrival order, which a shifted reload puts out of order.
+  const loaded = state?.chunks.map((chunk) => chunk.offset) ?? [];
+  let best = loaded.length > 0 ? Math.min(...loaded) : 0;
 
   for (const section of sections) {
     if (section.getBoundingClientRect().top - top > 0) break;
