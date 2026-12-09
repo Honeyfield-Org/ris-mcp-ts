@@ -570,3 +570,66 @@ test('a failed rail click restores the reading scroll position on a transport er
   expect(afterScrollTop).toBe(beforeScrollTop);
   expect(await callOffsets(page)).toEqual([0, 70_000]);
 });
+
+test('a host resize while a rail click is in flight keeps the skeleton and preserves the reading anchor on error (issue #133)', async ({
+  page,
+}) => {
+  await page.goto('about:blank');
+  await page.evaluate(installHostSim, {
+    widgetHtml: VIEWER_HTML,
+    mountResult: BIG_MOUNT_RESULT,
+    // Slow error so a host resize and the 500ms scroll-debounce window both
+    // land while the clicked section is still in flight.
+    callAnswers: [
+      { result: sectionResult(bigChunk(0)) },
+      {
+        delayMs: 1_500,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: 'RIS-Dienst vorübergehend nicht erreichbar.' }],
+        },
+      },
+    ],
+  });
+
+  const widget = page.frameLocator('iframe');
+  const current = widget.locator('.ris-outline-jump[aria-current="true"]');
+  await expect(widget.locator('.ris-outline-jump')).toHaveCount(10);
+
+  // Move to a loaded section past offset 0 so any reset to 0 shows up clearly.
+  await widget.locator('.ris-outline-jump[data-offset="10000"]').click();
+  await expect(current).toHaveAttribute('data-offset', '10000');
+
+  // Click an unloaded entry: skeleton replaces the pane and clamps scrollTop to 0.
+  await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
+  await expect(widget.locator('.ris-skeleton-label')).toHaveText('Abschnitt wird geladen …');
+
+  // Host resizes while the call is still in flight, inside the 500ms scroll
+  // debounce window from the skeleton swap.
+  await page.evaluate(() => {
+    (
+      window as unknown as {
+        __hostSim: { pushHostContext: (patch: Record<string, unknown>) => void };
+      }
+    ).__hostSim.pushHostContext({ containerDimensions: { height: 900, width: 1200 } });
+  });
+
+  // Wait past ANCHOR_DEBOUNCE_MS (500ms) while the call is still open: the
+  // skeleton must survive the resize, and the scroll-to-0 event from the swap
+  // must not move the rail mark back to offset 0.
+  await page.waitForTimeout(700);
+  await expect(widget.locator('.ris-skeleton-label')).toHaveText('Abschnitt wird geladen …');
+  expect(
+    await current.evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.offset)),
+  ).toEqual(['10000']);
+
+  // Error settles: the viewer restores the document at the remembered section
+  // by content offset and shows the notice underneath.
+  await expect(widget.locator('#ris-status .ris-notice-title')).toHaveText(
+    'Das Dokument konnte nicht geladen werden.',
+  );
+  await expect(widget.locator('.ris-skeleton-label')).toHaveCount(0);
+  await expect(current).toHaveAttribute('data-offset', '10000');
+  await expect(widget.locator('#ris-sec-10000')).toBeFocused();
+  expect(await callOffsets(page)).toEqual([0, 70_000]);
+});

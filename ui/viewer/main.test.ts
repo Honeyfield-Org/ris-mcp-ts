@@ -1688,8 +1688,35 @@ describe('a geometry change while reading', () => {
 
     expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
   });
+});
 
-  it('restores the saved scroll position when a rail click fails with a server error (issue #133)', async () => {
+describe('a failed rail click (#133)', () => {
+  async function openBigDocument(): Promise<void> {
+    answersWith({
+      structuredContent: bigChunk(0),
+      source: 'toolresult',
+      text: '',
+      isError: false,
+    });
+
+    await mount();
+    deliverInput?.({ dokumentnummer: BIG_DOKUMENTNUMMER });
+    deliver(emptyPayload());
+    await connect();
+  }
+
+  function jumps(): NodeListOf<HTMLButtonElement> {
+    return view().querySelectorAll<HTMLButtonElement>('.ris-outline-jump');
+  }
+
+  function currentJumpLabel(): string | undefined {
+    return (
+      view().querySelector('.ris-outline-jump[aria-current="true"]')?.firstChild?.textContent ??
+      undefined
+    );
+  }
+
+  it('restores the saved scroll position when a rail click fails with a server error', async () => {
     await openBigDocument();
 
     const pane = document.querySelector<HTMLElement>('.ris-doc-text');
@@ -1715,7 +1742,7 @@ describe('a geometry change while reading', () => {
     expect(noticeTitle()).toBe(COPY.documentErrorTitle);
   });
 
-  it('restores the saved scroll position when a rail click fails at the transport (issue #133)', async () => {
+  it('restores the saved scroll position when a rail click fails at the transport', async () => {
     await openBigDocument();
 
     const pane = document.querySelector<HTMLElement>('.ris-doc-text');
@@ -1736,7 +1763,7 @@ describe('a geometry change while reading', () => {
     expect(noticeTitle()).toBe(COPY.sessionExpired);
   });
 
-  it('returns to the remembered section by offset if the host resized during a failed rail click (issue #133)', async () => {
+  it('keeps the skeleton and sentinel disarmed across a mid-flight resize, then re-anchors by offset on error', async () => {
     await openBigDocument();
 
     // Move the reading position to a loaded section beyond offset 0.
@@ -1757,7 +1784,49 @@ describe('a geometry change while reading', () => {
     );
 
     jumps()[7].click();
-    // Host resizes while the section load is still in flight, rebuilding the pane.
+    // Host resizes while the section load is still in flight: the new pane keeps
+    // the skeleton instead of flashing the old text back, and leaves the
+    // sentinel disarmed until the call settles.
+    deliverContext?.({ containerDimensions: { height: 900, width: 1200 } });
+
+    expect(view().querySelector('.ris-skeleton-label')?.textContent).toBe(COPY.loadingSection);
+    expect(liveObservers()).toHaveLength(0);
+
+    release({
+      isError: true,
+      text: 'RIS-Dienst vorübergehend nicht erreichbar.',
+      structuredContent: undefined,
+    });
+    await settle();
+
+    expect(view().querySelector('.ris-skeleton-label')).toBeNull();
+    expect(liveObservers()).toHaveLength(1);
+    expect(document.activeElement?.id).toBe(`ris-sec-${BIG_OUTLINE[2].offset}`);
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+    expect(noticeTitle()).toBe(COPY.documentErrorTitle);
+  });
+
+  it('does not apply a stale pixel scroll after a mid-flight resize when anchor is 0', async () => {
+    await openBigDocument();
+
+    const pane = document.querySelector<HTMLElement>('.ris-doc-text');
+    expect(pane).not.toBeNull();
+    if (!pane) return;
+    pane.scrollTop = 420;
+
+    let release: (payload: {
+      isError: boolean;
+      text: string;
+      structuredContent: undefined;
+    }) => void = () => undefined;
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    jumps()[7].click();
     deliverContext?.({ containerDimensions: { height: 900, width: 1200 } });
 
     release({
@@ -1767,8 +1836,10 @@ describe('a geometry change while reading', () => {
     });
     await settle();
 
-    expect(document.activeElement?.id).toBe(`ris-sec-${BIG_OUTLINE[2].offset}`);
-    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+    // After a geometry change the pre-resize pixel offset no longer applies;
+    // with anchor 0 the pane renders at the top rather than jumping to a stale pixel.
+    const after = document.querySelector<HTMLElement>('.ris-doc-text');
+    expect(after?.scrollTop).toBe(0);
     expect(noticeTitle()).toBe(COPY.documentErrorTitle);
   });
 });

@@ -77,6 +77,8 @@ let state: ViewerState | null = null;
 let bridge: Bridge | null = null;
 /** Guards against a second section request while one is still running. */
 let pending = false;
+/** Active in-flight loading indicator, preserved across host-driven re-renders. */
+let inFlightLoading: { mode: 'prefetch' | 'append' | 'replace'; node: HTMLElement } | null = null;
 /** True once a call failed at the transport — every further one would too. */
 let expired = false;
 /** True once the handshake resolved: without it even `openLink` has no host. */
@@ -174,9 +176,20 @@ function render(restoreScrollTop?: number): void {
   const model = buildDocumentView(state);
   state.title = model.title;
   rendered = renderDocument(view, model, handlers, height);
-  rendered.textPane.scrollTop = scrollTop;
-  rendered.textPane.addEventListener('scroll', onScroll, { passive: true });
-  observeSentinel();
+  if (inFlightLoading?.mode === 'replace') {
+    // A host re-layout arrived while a clicked section is still loading: keep
+    // the skeleton in the new pane rather than flashing the old text back at
+    // scrollTop 0, and leave the sentinel disarmed until the call settles.
+    rendered.textPane.replaceChildren(inFlightLoading.node);
+  } else {
+    rendered.textPane.scrollTop = scrollTop;
+    rendered.textPane.addEventListener('scroll', onScroll, { passive: true });
+    if (inFlightLoading) {
+      rendered.textPane.append(inFlightLoading.node);
+    } else {
+      observeSentinel();
+    }
+  }
 
   if (pendingAnchor !== null && focusAfterJump(view, pendingAnchor)) {
     landedOn(pendingAnchor);
@@ -352,16 +365,19 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
   if (rendered) {
     const label = mode === 'replace' ? COPY.loadingSection : COPY.loadingMore;
     if (mode === 'replace') {
+      clearTimeout(anchorTimer);
       savedScrollTop = rendered.textPane.scrollTop;
       savedPane = rendered.textPane;
       loadingNode = createSkeleton(3, label);
       loadingNode.setAttribute('aria-hidden', 'true');
+      inFlightLoading = { mode, node: loadingNode };
       rendered.textPane.replaceChildren(loadingNode);
     } else {
       loadingNode = document.createElement('div');
       loadingNode.className = 'ris-doc-loading';
       loadingNode.textContent = label;
       loadingNode.setAttribute('aria-hidden', 'true');
+      inFlightLoading = { mode, node: loadingNode };
       rendered.textPane.append(loadingNode);
     }
     if (mode === 'prefetch') {
@@ -385,6 +401,11 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
       payload = await bridge.callTool({ name: CHUNK_TOOL, arguments: { ...key, offset } });
     } finally {
       clearTimeout(announcementTimer);
+      inFlightLoading = null;
+      // Replacing the pane with a skeleton clamps scrollTop to 0 and queues a
+      // scroll event in real browsers; discard that pending debounce timer
+      // before real text re-enters the pane.
+      if (mode === 'replace') clearTimeout(anchorTimer);
     }
     const outcome = interpretPayload(payload, 'section');
 
@@ -502,7 +523,7 @@ function restoreAfterFailedLoad(
   }
 
   keepReadingPosition();
-  render(pendingAnchor === null ? (savedScrollTop ?? undefined) : undefined);
+  render();
 }
 
 /**

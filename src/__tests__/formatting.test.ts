@@ -1935,9 +1935,14 @@ describe('scopeRisContent (issue #94)', () => {
     it('should pass through unchanged when documentContent appears only in text, not as a class', () => {
       const html =
         '<html><body><p>Die Klasse documentContent kommt hier nicht vor.</p></body></html>';
+      const loadSpy = vi.mocked(cheerio.load);
 
+      loadSpy.mockClear();
       const scoped = scopeRisContent(html);
 
+      // The substring prefilter lets this through to cheerio, which finds no
+      // `.documentContent` element and returns the identical string untouched.
+      expect(loadSpy).toHaveBeenCalledTimes(1);
       expect(scoped.html).toBe(html);
       expect(scoped.pageTitle).toBeNull();
     });

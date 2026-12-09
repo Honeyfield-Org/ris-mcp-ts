@@ -195,10 +195,12 @@ export function scopeRisContent(html: string): { html: string; pageTitle: string
   }
 
   // A union selector yields its matches in document order, which is what keeps
-  // the Warning above the text rather than behind it. Skip any match already
-  // nested inside another `.documentContent` so an outer block's serialisation
-  // never duplicates an inner one (only sibling blocks have been observed on
-  // RIS, but the guard costs nothing and keeps the union idempotent).
+  // the Warning above the text rather than behind it. Skip any match (whether a
+  // nested `.documentContent` or a `.document > .Warning` inside one) that
+  // already has a `.documentContent` ancestor, so an outer block's
+  // serialisation never duplicates an inner one (only sibling blocks have been
+  // observed on RIS, but the guard costs nothing and keeps the union
+  // idempotent).
   const kept = $('.documentContent, .document > .Warning')
     .filter((_, element) => $(element).parents('.documentContent').length === 0)
     .map((_, element) => $.html(element))
