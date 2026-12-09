@@ -181,6 +181,13 @@ export function htmlToText(htmlContent: string): string {
  * as the identical string, so the far more common path is not re-serialised.
  */
 export function scopeRisContent(html: string): { html: string; pageTitle: string | null } {
+  // Fast path: bare RIS documents never carry `.documentContent`. Skipping
+  // `cheerio.load` avoids an extra full-document parse on the majority path
+  // (issue #103) — a class selector cannot match without the substring.
+  if (!html.includes('documentContent')) {
+    return { html, pageTitle: null };
+  }
+
   const $ = cheerio.load(html);
 
   if ($('.documentContent').length === 0) {
@@ -188,8 +195,14 @@ export function scopeRisContent(html: string): { html: string; pageTitle: string
   }
 
   // A union selector yields its matches in document order, which is what keeps
-  // the Warning above the text rather than behind it.
+  // the Warning above the text rather than behind it. Skip any match (whether a
+  // nested `.documentContent` or a `.document > .Warning` inside one) that
+  // already has a `.documentContent` ancestor, so an outer block's
+  // serialisation never duplicates an inner one (only sibling blocks have been
+  // observed on RIS, but the guard costs nothing and keeps the union
+  // idempotent).
   const kept = $('.documentContent, .document > .Warning')
+    .filter((_, element) => $(element).parents('.documentContent').length === 0)
     .map((_, element) => $.html(element))
     .get();
   const pageTitle = $('head > title').first().text().trim();

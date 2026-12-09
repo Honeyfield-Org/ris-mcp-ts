@@ -29,8 +29,8 @@ generated sources are never stale; you rarely call it by hand.
 ## Testing
 
 ```bash
-pnpm test                # Server unit tests (1132 tests, 24 files) — node env
-pnpm run test:ui         # Widget tests under ui/ (447 tests, 10 files) — jsdom env
+pnpm test                # Server unit tests (1149 tests, 24 files) — node env
+pnpm run test:ui         # Widget tests under ui/ (452 tests, 10 files) — jsdom env
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report
 pnpm run test:integration # Integration tests (separate config, requires network)
@@ -42,7 +42,7 @@ not have one: `vitest.config.ts` (node, excludes `ui/**`) and
 `vitest.ui.config.ts` (jsdom, only `ui/**/*.test.ts`). `pnpm run check` runs
 both.
 
-The host-sim suite (`tests/host-sim/`, 29 specs in 4 files) is the third suite
+The host-sim suite (`tests/host-sim/`, 32 specs in 4 files) is the third suite
 and the only one outside vitest: Playwright mounts the *built* bundles in real
 iframes and drives them with real clicks, against a hand-rolled stub of the
 host side of the ext-apps postMessage protocol (`host-stub.ts`, injected via
@@ -215,7 +215,8 @@ tests/host-sim/        # Playwright host simulation: mounts the built bundles in
 ├── viewer.spec.ts     # Eager mount section + adoption, slow section call
 ├── viewer-big-doc.spec.ts # Big-doc scenario class: eager mount with rail,
 │                      # scroll lazy-load, prefetch margin + loading label,
-│                      # rail click with latency
+│                      # rail click with latency, failed jump scroll restore
+│                      # and in-flight resize
 └── viewer-fullscreen.spec.ts # Handshake declaration, toggle offered/withheld,
                        # grant, silent refusal, mode delta without dimensions,
                        # re-anchor across a geometry change
@@ -335,7 +336,10 @@ order, and reads `head > title` as the page title. It is applied **once**, in
 the HTML the outline is extracted from and the chunk cache all describe the same
 document — a second pass anywhere else would scope an already scoped fragment.
 A page without `.documentContent`, which is every bare-document route, comes
-back as the identical string rather than re-serialised. The page title replaces
+back as the identical string rather than re-serialised — and skips
+`cheerio.load()` completely via an `includes('documentContent')` prefilter
+(#103). Nested matches inside an outer `.documentContent` are filtered out so
+the union stays idempotent. The page title replaces
 `metadata.titel` only in the url branch (`titelIsInputUrl`), where the URL was
 the only name available: the search branch takes its title from the API and the
 number branch uses the Dokumentnummer, an identifier the caller can use again.
@@ -465,16 +469,15 @@ Further sections load through `ris_dokument_abschnitt` as the reader scrolls:
 one call in flight at a time, an `IntersectionObserver` rooted on the text pane
 prefetching several screens ahead (`PREFETCH_MARGIN`, 2000px since #93 — the
 harness proves the effective margin reaches a sentinel roughly 1 200px below the
-fold, and no test pins the literal value), paused while the tab is hidden. While
-an appended section is in flight, a `.ris-doc-loading` label („Abschnitt lädt
-…“, `COPY.loadingMore`) sits at the foot of the text and is removed when the
-call settles: a targeted DOM insert rather than a rendered state, because a
-`render()` mid-flight would re-arm the sentinel the call just disarmed. The
-price of that is cosmetic and known — a host resize mid-flight rebuilds the pane
-and silently drops the label until the answer arrives. The viewer is the one
-widget that sets a height and scrolls internally — without a real scroll
-container every sentinel intersects at once and lazy loading fetches the whole
-document.
+fold, and no test pins the literal value), paused while the tab is hidden.
+While an appended section is in flight, a `.ris-doc-loading` label („Abschnitt
+lädt …“, `COPY.loadingMore`) sits at the foot of the text and is removed when
+the call settles. Both that label and the `replace`-mode skeleton are tracked
+in `inFlightLoading` so a host resize mid-flight keeps the active loading
+indicator on the rebuilt pane and leaves `observeSentinel()` disarmed until the
+call settles (#133). The viewer is the one widget that sets a height and scrolls
+internally — without a real scroll container every sentinel intersects at once
+and lazy loading fetches the whole document.
 
 **`containerDimensions` carries two different statements** and `viewportHeight()`
 must not read them the same way: `height` is a container the host has already

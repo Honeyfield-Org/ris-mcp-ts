@@ -8,7 +8,12 @@
 
 import { readFileSync } from 'node:fs';
 
-import { describe, it, expect } from 'vitest';
+import * as cheerio from 'cheerio';
+import { describe, it, expect, vi } from 'vitest';
+
+// `spy: true` keeps cheerio's real implementation for every test in this file
+// while letting the #103 tests assert whether `cheerio.load` was called.
+vi.mock('cheerio', { spy: true });
 
 import {
   formatDate,
@@ -1909,6 +1914,60 @@ describe('scopeRisContent (issue #94)', () => {
       const fragment = '<p>Nur ein Absatz.</p>';
 
       expect(scopeRisContent(fragment)).toEqual({ html: fragment, pageTitle: null });
+    });
+
+    it('should skip cheerio.load when the HTML does not mention documentContent (issue #103)', () => {
+      const bareHtml = readFileSync(
+        new URL('./fixtures/nor12019037-excerpt.html', import.meta.url),
+        'utf8',
+      );
+      const loadSpy = vi.mocked(cheerio.load);
+
+      loadSpy.mockClear();
+      const scoped = scopeRisContent(bareHtml);
+
+      expect(scoped).toEqual({ html: bareHtml, pageTitle: null });
+      expect(loadSpy).not.toHaveBeenCalled();
+
+      // Control: a page carrying `.documentContent` still parses via cheerio.
+      scopeRisContent(gfHtml);
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('should pass through unchanged when documentContent appears only in text, not as a class', () => {
+      const html =
+        '<html><body><p>Die Klasse documentContent kommt hier nicht vor.</p></body></html>';
+      const loadSpy = vi.mocked(cheerio.load);
+
+      loadSpy.mockClear();
+      const scoped = scopeRisContent(html);
+
+      // The substring prefilter lets this through to cheerio, which finds no
+      // `.documentContent` element and returns the identical string untouched.
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      expect(scoped.html).toBe(html);
+      expect(scoped.pageTitle).toBeNull();
+    });
+  });
+
+  describe('nested .documentContent blocks (issue #103)', () => {
+    it('should serialize nested .documentContent elements only once', () => {
+      const html =
+        '<html><head><title>Test</title></head><body>' +
+        '<nav>Site Chrome</nav>' +
+        '<div class="documentContent">' +
+        '<p>Outer text</p>' +
+        '<div class="documentContent"><p>Inner unique text</p></div>' +
+        '</div>' +
+        '</body></html>';
+
+      const scoped = scopeRisContent(html);
+      const text = htmlToText(scoped.html);
+
+      expect(scoped.pageTitle).toBe('Test');
+      expect(text).toContain('Outer text');
+      expect(text.match(/Inner unique text/g)).toHaveLength(1);
+      expect(text).not.toContain('Site Chrome');
     });
   });
 });

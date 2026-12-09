@@ -488,3 +488,149 @@ test('scrolling back above the first heading after a shift marks no entry furthe
     await current.evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.offset)),
   ).toEqual([]);
 });
+
+test('a failed rail click restores the reading scroll position on a server error (issue #133)', async ({
+  page,
+}) => {
+  await page.goto('about:blank');
+  await page.evaluate(installHostSim, {
+    widgetHtml: VIEWER_HTML,
+    mountResult: BIG_MOUNT_RESULT,
+    // The eager offset-0 call, followed by a server error for the clicked
+    // unloaded section.
+    callAnswers: [
+      { result: sectionResult(bigChunk(0)) },
+      {
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: 'RIS-Dienst vorübergehend nicht erreichbar.' }],
+        },
+      },
+    ],
+  });
+
+  const widget = page.frameLocator('iframe');
+  const textPane = widget.locator('.ris-doc-text');
+  await expect(widget.locator('.ris-outline-jump')).toHaveCount(10);
+
+  // Scroll deep into the first loaded section, but stay short of the prefetch
+  // margin so no automatic section call fires before the click.
+  const beforeScrollTop = await textPane.evaluate((pane) => {
+    const target = Math.min(600, Math.floor((pane.scrollHeight - pane.clientHeight) / 3));
+    pane.scrollTop = target;
+    return pane.scrollTop;
+  });
+  expect(beforeScrollTop).toBeGreaterThan(0);
+
+  // Click an unloaded outline entry: the pane swaps to a skeleton (collapsing
+  // scrollTop to 0), the server answers with an error, and the pane re-renders.
+  await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
+
+  await expect(widget.locator('#ris-status .ris-notice-title')).toHaveText(
+    'Das Dokument konnte nicht geladen werden.',
+  );
+  await expect(widget.locator('#ris-status .ris-notice-detail')).toHaveText(
+    'RIS-Dienst vorübergehend nicht erreichbar.',
+  );
+
+  // The reading position survived the failed jump instead of snapping to 0.
+  const afterScrollTop = await textPane.evaluate((pane) => pane.scrollTop);
+  expect(afterScrollTop).toBe(beforeScrollTop);
+  expect(await callOffsets(page)).toEqual([0, 70_000]);
+});
+
+test('a failed rail click restores the reading scroll position on a transport error (issue #133)', async ({
+  page,
+}) => {
+  await page.goto('about:blank');
+  await page.evaluate(installHostSim, {
+    widgetHtml: VIEWER_HTML,
+    mountResult: BIG_MOUNT_RESULT,
+    callAnswers: [{ result: sectionResult(bigChunk(0)) }, { rpcError: 'session evicted' }],
+  });
+
+  const widget = page.frameLocator('iframe');
+  const textPane = widget.locator('.ris-doc-text');
+  await expect(widget.locator('.ris-outline-jump')).toHaveCount(10);
+
+  const beforeScrollTop = await textPane.evaluate((pane) => {
+    const target = Math.min(600, Math.floor((pane.scrollHeight - pane.clientHeight) / 3));
+    pane.scrollTop = target;
+    return pane.scrollTop;
+  });
+  expect(beforeScrollTop).toBeGreaterThan(0);
+
+  await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
+
+  await expect(widget.locator('#ris-status .ris-notice-title')).toHaveText(
+    'Verbindung abgelaufen — Dokument im Chat erneut anfordern.',
+  );
+
+  const afterScrollTop = await textPane.evaluate((pane) => pane.scrollTop);
+  expect(afterScrollTop).toBe(beforeScrollTop);
+  expect(await callOffsets(page)).toEqual([0, 70_000]);
+});
+
+test('a host resize while a rail click is in flight keeps the skeleton and preserves the reading anchor on error (issue #133)', async ({
+  page,
+}) => {
+  await page.goto('about:blank');
+  await page.evaluate(installHostSim, {
+    widgetHtml: VIEWER_HTML,
+    mountResult: BIG_MOUNT_RESULT,
+    // Slow error so a host resize and the 500ms scroll-debounce window both
+    // land while the clicked section is still in flight.
+    callAnswers: [
+      { result: sectionResult(bigChunk(0)) },
+      {
+        delayMs: 1_500,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: 'RIS-Dienst vorübergehend nicht erreichbar.' }],
+        },
+      },
+    ],
+  });
+
+  const widget = page.frameLocator('iframe');
+  const current = widget.locator('.ris-outline-jump[aria-current="true"]');
+  await expect(widget.locator('.ris-outline-jump')).toHaveCount(10);
+
+  // Move to a loaded section past offset 0 so any reset to 0 shows up clearly.
+  await widget.locator('.ris-outline-jump[data-offset="10000"]').click();
+  await expect(current).toHaveAttribute('data-offset', '10000');
+
+  // Click an unloaded entry: skeleton replaces the pane and clamps scrollTop to 0.
+  await widget.locator('.ris-outline-jump[data-offset="70000"]').click();
+  await expect(widget.locator('.ris-skeleton-label')).toHaveText('Abschnitt wird geladen …');
+
+  // Host resizes while the call is still in flight, inside the 500ms scroll
+  // debounce window from the skeleton swap.
+  await page.evaluate(() => {
+    (
+      window as unknown as {
+        __hostSim: { pushHostContext: (patch: Record<string, unknown>) => void };
+      }
+    ).__hostSim.pushHostContext({ containerDimensions: { height: 900, width: 1200 } });
+  });
+
+  // Wait past ANCHOR_DEBOUNCE_MS (500ms) while the call is still open: the
+  // skeleton must survive the resize rather than flashing the old text back at
+  // scrollTop 0, so `visibleAnchor()` sees no sections and the rail mark stays
+  // on 10000 instead of falling back to offset 0.
+  await page.waitForTimeout(700);
+  await expect(widget.locator('.ris-skeleton-label')).toHaveText('Abschnitt wird geladen …');
+  expect(
+    await current.evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.offset)),
+  ).toEqual(['10000']);
+
+  // Error settles: the viewer restores the document at the remembered section
+  // by content offset and shows the notice underneath.
+  await expect(widget.locator('#ris-status .ris-notice-title')).toHaveText(
+    'Das Dokument konnte nicht geladen werden.',
+  );
+  await expect(widget.locator('.ris-skeleton-label')).toHaveCount(0);
+  await expect(current).toHaveAttribute('data-offset', '10000');
+  await expect(widget.locator('#ris-sec-10000')).toBeFocused();
+  expect(await callOffsets(page)).toEqual([0, 70_000]);
+});
