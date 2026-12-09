@@ -154,12 +154,14 @@ const handlers: ViewerHandlers = {
   onToggleFullscreen: () => void toggleFullscreen(),
 };
 
-function render(): void {
+function render(restoreScrollTop?: number): void {
   if (!state) return;
 
   // Appended text lands below what is on screen, so the position the reader was
-  // at is still the right one after the subtree is replaced.
-  const scrollTop = rendered?.textPane.scrollTop ?? 0;
+  // at is still the right one after the subtree is replaced. A caller that
+  // replaced the pane with a skeleton before a load failed passes the scroll
+  // captured before that swap, because the skeleton collapsed scrollTop to 0.
+  const scrollTop = restoreScrollTop ?? rendered?.textPane.scrollTop ?? 0;
 
   stopObserving();
   // The session state belongs to the module, but every control that follows from
@@ -342,12 +344,16 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
   stopObserving();
 
   let loadingNode: HTMLElement | null = null;
+  let savedScrollTop: number | null = null;
+  let savedPane: HTMLElement | null = null;
   /** True once a shifted outline handed everything on to a reload of offset 0. */
   let handedOff = false;
   let announcementTimer: ReturnType<typeof setTimeout> | undefined;
   if (rendered) {
     const label = mode === 'replace' ? COPY.loadingSection : COPY.loadingMore;
     if (mode === 'replace') {
+      savedScrollTop = rendered.textPane.scrollTop;
+      savedPane = rendered.textPane;
       loadingNode = createSkeleton(3, label);
       loadingNode.setAttribute('aria-hidden', 'true');
       rendered.textPane.replaceChildren(loadingNode);
@@ -435,7 +441,7 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
         // view — forever, and hardest against a server that is rate-limiting.
         // The offset becomes a gap marker the reader may press instead.
         state.failedOffset = offset;
-        render();
+        restoreAfterFailedLoad(savedPane, savedScrollTop);
         statusArea.replaceChildren(outcome.node);
       } else {
         showEmpty(outcome.node);
@@ -451,7 +457,7 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
     pendingLabel = null;
     queuedJump = null;
 
-    if (state) render();
+    if (state) restoreAfterFailedLoad(savedPane, savedScrollTop);
     else showStatus('error', COPY.sessionExpired);
   } finally {
     if (!handedOff) {
@@ -470,6 +476,33 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
       if (!pending) loadingAnnouncement.textContent = '';
     }
   }
+}
+
+/**
+ * Re-render after a section load failed without losing where the reader was.
+ *
+ * A `replace` load swapped the text pane for a skeleton, collapsing `scrollTop`
+ * to 0. When nothing resized the pane in between, the text is unchanged and the
+ * saved pixel position is exact; if a host re-layout replaced the pane while
+ * the call was in flight, fall back to the remembered content offset instead
+ * (issue #133).
+ */
+function restoreAfterFailedLoad(
+  savedPane: HTMLElement | null,
+  savedScrollTop: number | null,
+): void {
+  if (savedPane === null) {
+    render();
+    return;
+  }
+
+  if (rendered?.textPane === savedPane) {
+    render(savedScrollTop ?? undefined);
+    return;
+  }
+
+  keepReadingPosition();
+  render(pendingAnchor === null ? (savedScrollTop ?? undefined) : undefined);
 }
 
 /**

@@ -1688,4 +1688,87 @@ describe('a geometry change while reading', () => {
 
     expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
   });
+
+  it('restores the saved scroll position when a rail click fails with a server error (issue #133)', async () => {
+    await openBigDocument();
+
+    const pane = document.querySelector<HTMLElement>('.ris-doc-text');
+    expect(pane).not.toBeNull();
+    if (!pane) return;
+    pane.scrollTop = 420;
+
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      // Simulate Chromium clamping scrollTop to 0 when the skeleton replaces the text.
+      pane.scrollTop = 0;
+      return {
+        isError: true,
+        text: 'RIS-Dienst vorübergehend nicht erreichbar.',
+        structuredContent: undefined,
+      };
+    });
+
+    jumps()[7].click();
+    await settle();
+
+    const after = document.querySelector<HTMLElement>('.ris-doc-text');
+    expect(after?.scrollTop).toBe(420);
+    expect(noticeTitle()).toBe(COPY.documentErrorTitle);
+  });
+
+  it('restores the saved scroll position when a rail click fails at the transport (issue #133)', async () => {
+    await openBigDocument();
+
+    const pane = document.querySelector<HTMLElement>('.ris-doc-text');
+    expect(pane).not.toBeNull();
+    if (!pane) return;
+    pane.scrollTop = 420;
+
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      pane.scrollTop = 0;
+      throw new Error('session evicted');
+    });
+
+    jumps()[7].click();
+    await settle();
+
+    const after = document.querySelector<HTMLElement>('.ris-doc-text');
+    expect(after?.scrollTop).toBe(420);
+    expect(noticeTitle()).toBe(COPY.sessionExpired);
+  });
+
+  it('returns to the remembered section by offset if the host resized during a failed rail click (issue #133)', async () => {
+    await openBigDocument();
+
+    // Move the reading position to a loaded section beyond offset 0.
+    jumps()[2].click();
+    await settle();
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+
+    let release: (payload: {
+      isError: boolean;
+      text: string;
+      structuredContent: undefined;
+    }) => void = () => undefined;
+    (bridge.callTool as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    jumps()[7].click();
+    // Host resizes while the section load is still in flight, rebuilding the pane.
+    deliverContext?.({ containerDimensions: { height: 900, width: 1200 } });
+
+    release({
+      isError: true,
+      text: 'RIS-Dienst vorübergehend nicht erreichbar.',
+      structuredContent: undefined,
+    });
+    await settle();
+
+    expect(document.activeElement?.id).toBe(`ris-sec-${BIG_OUTLINE[2].offset}`);
+    expect(currentJumpLabel()).toBe(BIG_OUTLINE[2].label);
+    expect(noticeTitle()).toBe(COPY.documentErrorTitle);
+  });
 });
