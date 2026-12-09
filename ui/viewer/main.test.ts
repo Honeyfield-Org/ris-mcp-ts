@@ -1378,6 +1378,27 @@ describe('a geometry change while reading', () => {
     expect(document.activeElement?.id).toBe(`ris-sec-${BIG_OUTLINE[5].offset}`);
   });
 
+  it('keeps the loading label and sentinel disarmed when the host resizes during a prefetch', async () => {
+    await openBigDocument();
+
+    const finish = answersWhenTold();
+    await scrollToEnd();
+    expect(loadingLabel()?.textContent).toBe(COPY.loadingMore);
+    expect(liveObservers()).toHaveLength(0);
+
+    // A host resize mid-flight rebuilds the pane, but must keep the in-flight
+    // loading label attached and leave the sentinel disarmed until the call settles.
+    deliverContext?.({ containerDimensions: { height: 900, width: 1200 } });
+
+    expect(loadingLabel()?.textContent).toBe(COPY.loadingMore);
+    expect(liveObservers()).toHaveLength(0);
+
+    await finish(bigSection(25_000));
+
+    expect(loadingLabel()).toBeNull();
+    expect(liveObservers()).toHaveLength(1);
+  });
+
   it('marks no rail entry while a shifted document reloads its opening section', async () => {
     await openBigDocument();
 

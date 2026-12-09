@@ -30,7 +30,7 @@ generated sources are never stale; you rarely call it by hand.
 
 ```bash
 pnpm test                # Server unit tests (1149 tests, 24 files) — node env
-pnpm run test:ui         # Widget tests under ui/ (451 tests, 10 files) — jsdom env
+pnpm run test:ui         # Widget tests under ui/ (452 tests, 10 files) — jsdom env
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report
 pnpm run test:integration # Integration tests (separate config, requires network)
@@ -469,15 +469,15 @@ Further sections load through `ris_dokument_abschnitt` as the reader scrolls:
 one call in flight at a time, an `IntersectionObserver` rooted on the text pane
 prefetching several screens ahead (`PREFETCH_MARGIN`, 2000px since #93 — the
 harness proves the effective margin reaches a sentinel roughly 1 200px below the
-fold, and no test pins the literal value), paused while the tab is hidden. While an appended section is in flight, a `.ris-doc-loading` label („Abschnitt
+fold, and no test pins the literal value), paused while the tab is hidden.
+While an appended section is in flight, a `.ris-doc-loading` label („Abschnitt
 lädt …“, `COPY.loadingMore`) sits at the foot of the text and is removed when
-the call settles. Both that label and the `replace`-mode skeleton are tracked in
-`inFlightLoading` so a host resize mid-flight keeps the active loading indicator
-on the rebuilt pane and leaves `observeSentinel()` disarmed until the call
-settles (#133). The viewer is the one
-widget that sets a height and scrolls internally — without a real scroll
-container every sentinel intersects at once and lazy loading fetches the whole
-document.
+the call settles. Both that label and the `replace`-mode skeleton are tracked
+in `inFlightLoading` so a host resize mid-flight keeps the active loading
+indicator on the rebuilt pane and leaves `observeSentinel()` disarmed until the
+call settles (#133). The viewer is the one widget that sets a height and scrolls
+internally — without a real scroll container every sentinel intersects at once
+and lazy loading fetches the whole document.
 
 **`containerDimensions` carries two different statements** and `viewportHeight()`
 must not read them the same way: `height` is a container the host has already

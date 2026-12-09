@@ -357,7 +357,7 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
   stopObserving();
 
   let loadingNode: HTMLElement | null = null;
-  let savedScrollTop: number | null = null;
+  let savedScrollTop: number | undefined;
   let savedPane: HTMLElement | null = null;
   /** True once a shifted outline handed everything on to a reload of offset 0. */
   let handedOff = false;
@@ -365,7 +365,10 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
   if (rendered) {
     const label = mode === 'replace' ? COPY.loadingSection : COPY.loadingMore;
     if (mode === 'replace') {
-      clearTimeout(anchorTimer);
+      // Flush any debounced user scroll while the real sections are still in
+      // the pane, so a subsequent resize + error anchors to where the reader
+      // actually was rather than the section before the last scroll.
+      flushScrollAnchor();
       savedScrollTop = rendered.textPane.scrollTop;
       savedPane = rendered.textPane;
       loadingNode = createSkeleton(3, label);
@@ -402,10 +405,13 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
     } finally {
       clearTimeout(announcementTimer);
       inFlightLoading = null;
-      // Replacing the pane with a skeleton clamps scrollTop to 0 and queues a
-      // scroll event in real browsers; discard that pending debounce timer
-      // before real text re-enters the pane.
-      if (mode === 'replace') clearTimeout(anchorTimer);
+      // Defensive: while the skeleton is up `visibleAnchor()` already ignores
+      // it, and clearing any pending debounce timer ensures a scroll-to-0 event
+      // queued by the skeleton swap cannot fire after real text returns.
+      if (mode === 'replace') {
+        clearTimeout(anchorTimer);
+        anchorTimer = undefined;
+      }
     }
     const outcome = interpretPayload(payload, 'section');
 
@@ -506,11 +512,12 @@ async function loadSection(offset: number, mode: 'prefetch' | 'append' | 'replac
  * to 0. When nothing resized the pane in between, the text is unchanged and the
  * saved pixel position is exact; if a host re-layout replaced the pane while
  * the call was in flight, fall back to the remembered content offset instead
- * (issue #133).
+ * (at anchor 0 the rebuilt pane intentionally renders at the top rather than
+ * re-applying a pre-resize pixel offset, consistent with #80) (issue #133).
  */
 function restoreAfterFailedLoad(
   savedPane: HTMLElement | null,
-  savedScrollTop: number | null,
+  savedScrollTop: number | undefined,
 ): void {
   if (savedPane === null) {
     render();
@@ -518,7 +525,7 @@ function restoreAfterFailedLoad(
   }
 
   if (rendered?.textPane === savedPane) {
-    render(savedScrollTop ?? undefined);
+    render(savedScrollTop);
     return;
   }
 
@@ -616,20 +623,26 @@ function landedOn(offset: number): void {
   jumpScrollTop = rendered?.textPane.scrollTop ?? null;
 }
 
+function flushScrollAnchor(): void {
+  if (anchorTimer === undefined) return;
+  clearTimeout(anchorTimer);
+  anchorTimer = undefined;
+
+  // The pane has not moved since a jump put it there: the scroll was ours.
+  if (rendered?.textPane.scrollTop === jumpScrollTop) return;
+  jumpScrollTop = null;
+
+  const next = visibleAnchor();
+  if (next === anchorOffset) return;
+
+  anchorOffset = next;
+  markCurrentSection(view, next);
+  persist();
+}
+
 function onScroll(): void {
   clearTimeout(anchorTimer);
-  anchorTimer = setTimeout(() => {
-    // The pane has not moved since a jump put it there: the scroll was ours.
-    if (rendered?.textPane.scrollTop === jumpScrollTop) return;
-    jumpScrollTop = null;
-
-    const next = visibleAnchor();
-    if (next === anchorOffset) return;
-
-    anchorOffset = next;
-    markCurrentSection(view, next);
-    persist();
-  }, ANCHOR_DEBOUNCE_MS);
+  anchorTimer = setTimeout(flushScrollAnchor, ANCHOR_DEBOUNCE_MS);
 }
 
 /**

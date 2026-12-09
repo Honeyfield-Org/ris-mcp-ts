@@ -11,6 +11,8 @@ import { readFileSync } from 'node:fs';
 import * as cheerio from 'cheerio';
 import { describe, it, expect, vi } from 'vitest';
 
+// `spy: true` keeps cheerio's real implementation for every test in this file
+// while letting the #103 tests assert whether `cheerio.load` was called.
 vi.mock('cheerio', { spy: true });
 
 import {

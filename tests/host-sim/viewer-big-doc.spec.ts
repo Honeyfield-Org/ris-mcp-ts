@@ -615,8 +615,9 @@ test('a host resize while a rail click is in flight keeps the skeleton and prese
   });
 
   // Wait past ANCHOR_DEBOUNCE_MS (500ms) while the call is still open: the
-  // skeleton must survive the resize, and the scroll-to-0 event from the swap
-  // must not move the rail mark back to offset 0.
+  // skeleton must survive the resize rather than flashing the old text back at
+  // scrollTop 0, so `visibleAnchor()` sees no sections and the rail mark stays
+  // on 10000 instead of falling back to offset 0.
   await page.waitForTimeout(700);
   await expect(widget.locator('.ris-skeleton-label')).toHaveText('Abschnitt wird geladen …');
   expect(
