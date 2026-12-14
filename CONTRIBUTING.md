@@ -114,7 +114,8 @@ Run `pnpm run build` after each change (or use `pnpm run dev` in a separate term
 
 ### Language
 
-- **Tool descriptions and error messages** are written in **German** (the target audience is Austrian legal professionals)
+- **User-facing error messages** and tool **`title`s** are in **German** (the target audience is Austrian legal professionals)
+- **Tool descriptions** and parameter `.describe()` texts are in **English**
 - Code, comments, and documentation are in **English**
 
 ### TypeScript / ESM
@@ -161,63 +162,100 @@ The most common contribution is adding a new RIS tool. Each tool lives in its ow
 
 ### 1. Create the tool file
 
-Create `src/tools/<name>.ts` with this structure:
+Create `src/tools/<name>.ts`. Search tools register through `registerAppTool` from the MCP Apps extension, so their results also render in the result-list widget. Copy a small existing tool such as `src/tools/bezirke.ts`; the shape is:
 
 ```typescript
+import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { searchRIS } from '../client.js';
+
+import { search<Name> } from '../client.js';
 import {
-  buildBaseParams,
   addOptionalParams,
+  buildBaseParams,
+  buildQueryEcho,
+  createValidationErrorResponse,
   executeSearchTool,
   hasAnyParam,
-  createValidationErrorResponse,
 } from '../helpers.js';
+import { LimitSchema, SearchResultOutputShape, SeiteSchema } from '../types.js';
+import { SEARCH_WIDGET_META } from '../widgets.js';
 
 export function register<Name>Tool(server: McpServer): void {
-  server.tool(
+  registerAppTool(
+    server,
     'ris_<name>',
-    'German description of the tool',
     {
-      // Zod schema for parameters
-      suchworte: z.string().optional().describe('Volltextsuche'),
-      titel: z.string().optional().describe('Suche im Titel'),
-      // ... more params
+      title: 'Deutscher Anzeigename',
+      description: 'English description: what the tool finds, when to use it, example queries.',
+      inputSchema: {
+        suchworte: z.string().max(1000).optional().describe('Full-text search terms'),
+        titel: z.string().max(500).optional().describe('Search in titles'),
+        seite: SeiteSchema.describe('Page number (default: 1)'),
+        limit: LimitSchema,
+        response_format: z.enum(['markdown', 'json']).default('markdown'),
+      },
+      outputSchema: SearchResultOutputShape,
+      annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
+      _meta: SEARCH_WIDGET_META,
     },
-    async (params) => {
-      // 1. Validate that at least one search param is provided
-      if (!hasAnyParam(params, ['suchworte', 'titel'])) {
-        return createValidationErrorResponse(['suchworte', 'titel']);
+    async (args, extra) => {
+      const { suchworte, titel, seite, limit, response_format } = args;
+
+      // 1. At least one search parameter (German error text)
+      if (!hasAnyParam(args, ['suchworte', 'titel'])) {
+        return createValidationErrorResponse([
+          'suchworte` für Volltextsuche',
+          'titel` für Titelsuche',
+        ]);
       }
 
-      // 2. Build API request params
-      const apiParams = buildBaseParams('ApplikationName', params);
-      addOptionalParams(apiParams, params, ['suchworte', 'titel']);
+      // 2. RIS request parameters
+      const params = buildBaseParams('ApplikationName', limit, seite);
+      addOptionalParams(params, [
+        [suchworte, 'Suchworte'],
+        [titel, 'Titel'],
+      ]);
 
-      // 3. Execute search with standard error handling
-      return executeSearchTool(apiParams, params.response_format);
+      // 3. Search, format, truncate, structuredContent + query echo for pagination
+      return executeSearchTool(
+        search<Name>,
+        params,
+        response_format,
+        extra.signal,
+        buildQueryEcho('ris_<name>', args),
+      );
     },
   );
 }
 ```
 
-### 2. Register in the barrel file
+Points that are easy to miss:
 
-Add your tool to `src/tools/index.ts`:
+- Do not use the deprecated `server.tool(...)` overload.
+- Keep all three annotations, `destructiveHint: false` included (see DECISIONS.md).
+- Cap every free-text parameter with `.max(...)` and use enums where RIS has a fixed list.
+- Pass `extra.signal` so a client cancellation reaches the RIS fetch.
+- A new endpoint also needs its search function in `src/client.ts`.
+
+### 2. Register the tool
+
+Add it to `registerToolsOn()` in `src/tools/index.ts`:
 
 ```typescript
 import { register<Name>Tool } from './<name>.js';
 
-export function registerAllTools(server: McpServer): void {
+export function registerToolsOn(server: McpServer, documentCache: DocumentCache): void {
   // ... existing tools
   register<Name>Tool(server);
 }
 ```
 
+Then update the tool count and tables in `CLAUDE.md` and `README.md`.
+
 ### 3. Write tests
 
-Create `src/__tests__/<name>.test.ts` — mock HTTP calls, don't hit the real API. See existing test files for examples.
+Create `src/__tests__/<name>.test.ts` — stub `fetch`, don't hit the real API: `pnpm test` must pass without network. See existing test files for examples; live checks belong in `tests/integration/`.
 
 ### 4. Run checks
 

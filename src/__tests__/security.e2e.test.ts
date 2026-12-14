@@ -361,7 +361,34 @@ describe('SSRF protection on search-derived content URL', () => {
 // 2. String Max-Length Tests
 // =============================================================================
 
+/**
+ * The "accept" cases below prove that a value passes schema validation, so the
+ * call reaches the RIS client. Stub the search API with an empty result (not an
+ * error, see DECISIONS.md) so they stay offline and deterministic.
+ */
+function stubEmptySearch(): ReturnType<typeof vi.fn> {
+  const mockFetch = vi.fn(() =>
+    Promise.resolve({
+      ok: true,
+      text: () =>
+        Promise.resolve(JSON.stringify({ OgdSearchResult: { OgdDocumentResults: { Hits: 0 } } })),
+    }),
+  );
+  vi.stubGlobal('fetch', mockFetch);
+  return mockFetch;
+}
+
 describe('String max-length validation', () => {
+  let mockFetch: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    mockFetch = stubEmptySearch();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   const longString = 'x'.repeat(1001);
 
   it('should reject suchworte exceeding 1000 chars on ris_bundesrecht', async () => {
@@ -433,8 +460,9 @@ describe('String max-length validation', () => {
       arguments: { suchworte: 'x'.repeat(1000) },
     });
 
-    // Should not be a validation error (may still fail due to API, but not Zod)
+    // Passed validation and reached the (stubbed) RIS API
     expect(result.isError).not.toBe(true);
+    expect(mockFetch).toHaveBeenCalled();
   });
 });
 
@@ -443,6 +471,16 @@ describe('String max-length validation', () => {
 // =============================================================================
 
 describe('Enum restrictions on applikation and gericht', () => {
+  let mockFetch: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    mockFetch = stubEmptySearch();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it('should reject invalid applikation on ris_bundesrecht', async () => {
     const result = await client.callTool({
       name: 'ris_bundesrecht',
@@ -458,9 +496,9 @@ describe('Enum restrictions on applikation and gericht', () => {
       arguments: { suchworte: 'test', applikation: 'BrKons' },
     });
 
-    // Should not be a schema validation error
     expect(result.isError).not.toBe(true);
-  }, 15000);
+    expect(mockFetch).toHaveBeenCalled();
+  });
 
   it('should reject invalid applikation on ris_landesrecht', async () => {
     const result = await client.callTool({
@@ -478,6 +516,7 @@ describe('Enum restrictions on applikation and gericht', () => {
     });
 
     expect(result.isError).not.toBe(true);
+    expect(mockFetch).toHaveBeenCalled();
   });
 
   it('should reject invalid gerichtsbarkeit on ris_judikatur', async () => {
@@ -497,7 +536,8 @@ describe('Enum restrictions on applikation and gericht', () => {
     });
 
     expect(result.isError).not.toBe(true);
-  }, 15000);
+    expect(mockFetch).toHaveBeenCalled();
+  });
 
   it('should reject arbitrary string as applikation probe attempt', async () => {
     const result = await client.callTool({
