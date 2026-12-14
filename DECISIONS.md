@@ -57,6 +57,8 @@
 ## Offen
 
 - Elicitation (SDK v2) als Kandidat für den Auth-/Paywall-Flow aus Issue #24 — entscheidet den v2-Migrationszeitpunkt mit.
+- Skills over MCP (Spec 2026-07-28, also SDK v2) als zweiter Kandidat neben Elicitation: Recherche-Workflows (Norm in geltender Fassung finden und zitieren, Judikatur zu einer Norm als Linie darstellen) reisen dann mit dem Server statt als separates Client-Plugin. Voraussetzung: ausgelieferte Skills dürfen nur auf die Tools dieses Servers verweisen — Workflows, die zusätzlich EUR-Lex brauchen, bleiben außerhalb. Ausgelöst wird es erst, wenn das TS-SDK v2 Skills offiziell unterstützt und ext-apps auf v2 geprüft ist; die im ersten Aktiv-Eintrag für Q4 2026 angesetzte v1-Neubewertung soll beide Kandidaten zusammen abwägen (Bewertung 2026-11-25).
+- Tasks und File Uploads (Spec 2026-07-28) bewusst nicht vorgemerkt: alle Calls sind kurze Lesezugriffe (≤ 30 s Timeout) und der Server nimmt keine Dateien entgegen (Bewertung 2026-11-25).
 
 ## Verworfen
 

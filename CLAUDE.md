@@ -29,8 +29,8 @@ generated sources are never stale; you rarely call it by hand.
 ## Testing
 
 ```bash
-pnpm test                # Server unit tests (1149 tests, 24 files) — node env
-pnpm run test:ui         # Widget tests under ui/ (452 tests, 10 files) — jsdom env
+pnpm test                # Server unit + e2e tests — node env, offline
+pnpm run test:ui         # Widget tests under ui/ — jsdom env
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report
 pnpm run test:integration # Integration tests (separate config, requires network)
@@ -41,6 +41,14 @@ Two separate vitest projects, because the widget needs a DOM and the server must
 not have one: `vitest.config.ts` (node, excludes `ui/**`) and
 `vitest.ui.config.ts` (jsdom, only `ui/**/*.test.ts`). `pnpm run check` runs
 both.
+
+`pnpm test` must stay **offline**: the `*.e2e.test.ts` files talk to the server
+over an `InMemoryTransport`, so any case whose call gets past validation reaches
+the RIS client and needs `fetch` stubbed (`vi.stubGlobal('fetch', …)`, unstubbed
+in `afterEach`). An empty search result is a valid stub, since empty results are
+not errors. A case that hits the live API passes in CI and fails on every
+machine without network. Live checks belong in `tests/integration/`
+(`test:integration`).
 
 The host-sim suite (`tests/host-sim/`, 32 specs in 4 files) is the third suite
 and the only one outside vitest: Playwright mounts the *built* bundles in real
@@ -122,6 +130,24 @@ pnpm run format:check    # Prettier check
 ```
 
 Pre-commit hooks (Husky) auto-run `prettier --write` and `eslint --fix` on staged `.ts` files. Commits must follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`, etc.) — enforced by commitlint.
+
+### Dependencies
+
+Dependabot (`.github/dependabot.yml`) opens weekly grouped PRs for minor and
+patch updates; major updates are ignored and done by hand. Security alerts on
+**transitive** packages often get no Dependabot PR (e.g. `hono` and
+`@hono/node-server`, pulled in by `@modelcontextprotocol/sdk`). Fix them in the
+lockfile:
+
+1. `pnpm why <pkg>` to see which direct dependency pulls it in.
+2. `pnpm update <pkg>` when the patched version is inside the parent's semver
+   range — a lockfile-only change.
+3. Only if the parent pins an affected range: bump the parent, or as a last
+   resort add a `pnpm.overrides` entry in `package.json` (and note why).
+
+A dev-only package (e.g. `minimatch` via the ESLint toolchain) never ships in
+the server, but is fixed the same way, usually by bumping the owning toolchain
+to its current minor. Run `pnpm run check` before opening the PR.
 
 ## Code Architecture
 
@@ -790,11 +816,11 @@ Unknown prefixes fall back to a Justiz search.
 | `src/__tests__/http.test.ts` | HTTP transport tests |
 | `Dockerfile` | Multi-stage build (node:22-alpine) |
 | `.dockerignore` | Docker build excludes |
-| `.github/workflows/release.yml` | CI/CD: release + Lightsail deploy |
+| `.github/workflows/release.yml` | Release: check, GitHub Release, npm + MCP Registry publish, calls deploy |
+| `.github/workflows/deploy.yml` | Docker image → ECR → gateway switch + live version check; manual rollback ("Deploy Gateway") |
 
 ## Documentation
 
 - API Docs: `docs/Dokumentation_OGD-RIS_API.md` (Markdown) / `docs/Dokumentation_OGD-RIS_API.pdf`
-- Deployment Spec: `specs/done/AWS_LIGHTSAIL_DEPLOYMENT.md` — local only, `specs/` is gitignored
 - Decisions log: `DECISIONS.md` (Aktiv / Offen / Verworfen) — read it before changing anything structural
 - RIS API v2.6: https://data.bka.gv.at/ris/api/v2.6/
