@@ -22,7 +22,6 @@ import {
   getDocumentContent,
 } from '../../client.js';
 import { loadDocument } from '../../document-loader.js';
-import { extractOutline } from '../../formatting.js';
 import { parseSearchResults } from '../../parser.js';
 
 describe('RIS API Smoke Tests', () => {
@@ -134,7 +133,7 @@ describe('RIS API Smoke Tests', () => {
 
       if (result.success) {
         expect(typeof result.html).toBe('string');
-        expect(result.html.length).toBeGreaterThan(0);
+        expect(result.html?.length).toBeGreaterThan(0);
         expect(typeof result.url).toBe('string');
         expect(result.url).toContain('NOR40045103');
       }
@@ -180,7 +179,7 @@ describe('RIS API Smoke Tests', () => {
         return;
       }
 
-      const { text, html } = loaded.document;
+      const { text, outline } = loaded.document;
       const content = text.split('## Inhalt\n\n')[1];
       expect(content).toBeDefined();
 
@@ -193,7 +192,6 @@ describe('RIS API Smoke Tests', () => {
       // The outline is the viewer's jump rail, built the way both document
       // tools build it. "Über diese Seite" is the footer's screenreader
       // heading — the first entry a reader would see if scoping missed.
-      const outline = extractOutline(html, text);
       expect(outline.length).toBeGreaterThan(0);
       expect(outline.map((entry) => entry.label)).not.toContain('Über diese Seite');
     });

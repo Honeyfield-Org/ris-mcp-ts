@@ -6,8 +6,7 @@
  * formatting, and document content preparation.
  */
 
-import * as cheerio from 'cheerio';
-
+import { readDocumentHtml, type SourceHeading } from './document-html.js';
 import { JUDIKATUR_GERICHTSBARKEITEN } from './facets.js';
 import type { Document, SearchResult } from './types.js';
 
@@ -57,157 +56,10 @@ export function formatDate(dateStr: string | null | undefined): string {
 // HTML Processing
 // =============================================================================
 
-/**
- * Block-level elements, whose boundaries have to survive into the text output.
- * cheerio's `.text()` concatenates text nodes without any separator, so RIS
- * markup like `<h1>Kurztitel</h1><p>Allgemeines...</p>` would otherwise come out
- * as "KurztitelAllgemeines...".
- *
- * `td`/`th` and `br` are deliberately absent: they are separated by the cell and
- * line-break rules in `htmlToText()` instead, which keep a table row on one line
- * rather than exploding it into one paragraph per cell. Dropping them here
- * without those rules would bring back the gluing of issue #64.
- */
-const BLOCK_LEVEL_ELEMENTS =
-  'address, article, aside, blockquote, dd, div, dl, dt, fieldset, figcaption, figure, ' +
-  'footer, form, h1, h2, h3, h4, h5, h6, header, hr, li, main, nav, ol, p, pre, section, ' +
-  'table, tbody, tfoot, thead, tr, ul';
+export { scopeRisContent } from './document-html.js';
 
-/** Table cells, which separate columns of a row rather than paragraphs. */
-const TABLE_CELLS = 'td, th';
-
-/**
- * Convert HTML to clean readable text using cheerio.
- */
 export function htmlToText(htmlContent: string): string {
-  if (!htmlContent) {
-    return '';
-  }
-
-  const $ = cheerio.load(htmlContent);
-
-  // Remove script, style, and head elements
-  $('script, style, head').remove();
-
-  // RIS renders every structural marker twice: a visible form carrying
-  // aria-hidden="true" and a redundant spoken form in .sr-only, e.g.
-  // `<span aria-hidden="true">(1)</span><span class="sr-only">Absatz eins,</span>`.
-  // Both end up in .text(), so each marker is duplicated in the text handed to
-  // the model. The pair is redundant by construction, so dropping the spoken
-  // half loses no information.
-  $('.sr-only').remove();
-
-  // A `<br>` breaks the line inside its block, it does not open a new one.
-  $('br').replaceWith('\n');
-
-  // RIS sets the Absatz number as an inline span directly against its text
-  // (`<span class="Absatzzahl">(1)</span><span>Jedermann ...</span>`), which
-  // reads as "(1)Jedermann". The class always wraps the complete marker token,
-  // so a trailing space cannot split a word.
-  $('.Absatzzahl').after(' ');
-
-  // A table cell is a column boundary, not a paragraph boundary: cells are
-  // joined by spaces and `tr` (a block element above) carries the line break for
-  // the row. RIS wraps the content of a cell in a block of its own —
-  // `<td><p class="InhaltEintrag">152,60</p></td>` — so those nested blocks have
-  // to yield a space as well, or the row falls apart into one paragraph per cell.
-  const blocks = $(BLOCK_LEVEL_ELEMENTS);
-  const cellBlocks = blocks.filter((_, element) => $(element).closest(TABLE_CELLS).length > 0);
-
-  cellBlocks.before(' ').after(' ');
-  blocks.not(cellBlocks).before('\n').after('\n');
-  $(TABLE_CELLS).after(' ');
-
-  // RIS pretty-prints its table markup, so the source itself carries newlines
-  // between and inside the cells (`</td>\n<td>\n<p>...`). Those would survive
-  // into the output and tear the row apart again, so line breaks inside a row
-  // fold into a space; the runs of spaces this leaves are collapsed by the
-  // general whitespace pass below. The line break for the row comes from the
-  // `tr` boundary, which sits outside the row and is untouched by this. The
-  // character class names the line breaks rather than using `\s`, which would
-  // also fold the non-breaking spaces RIS holds citations together with — those
-  // survive here as everywhere else in the output.
-  $('tr')
-    .find('*')
-    .addBack()
-    .contents()
-    .each((_, node) => {
-      if (node.type === 'text') {
-        node.data = node.data.replace(/[\r\n]+/g, ' ');
-      }
-    });
-
-  // Process the body or entire document
-  let text = $('body').length > 0 ? $('body').text() : $.text();
-
-  // Clean up whitespace. Lines are trimmed first: the inserted boundaries leave
-  // whitespace-only lines behind, which would otherwise survive the newline
-  // collapse below.
-  text = text
-    .split('\n')
-    .map((line) => line.trim())
-    .join('\n')
-    .replace(/[ \t]+/g, ' ') // Normalize multiple spaces
-    .replace(/\n{3,}/g, '\n\n') // Normalize multiple newlines
-    .trim();
-
-  return text;
-}
-
-/**
- * Reduce a full RIS *website* page to the document it displays.
- *
- * `ris_dokument` mostly fetches bare document HTML, but two of its routes serve
- * a rendered page instead — `GeltendeFassung.wxe` (a whole consolidated law) and
- * `Dokument.wxe` (a single norm). Those carry the site around the text: skip
- * links ("Seitenbereiche:"), the header menu, a version navigation, the footer
- * ("Zum Seitenanfang", the Bundeskanzleramt copyright line). Handed to
- * {@link htmlToText} whole, the reader gets the navigation first and the law
- * somewhere below it, and {@link extractOutline} offers the chrome headings as
- * jump targets (issue #94).
- *
- * The site is dropped by *keeping* `.documentContent` rather than by removing
- * the chrome, because the chrome is not addressable: the version navigation on
- * `Dokument.wxe` is an attribute-less `<div>` that no selector can name. The one
- * exception is `.Warning` — chrome by position, content by meaning, since it
- * says whether the Fassung below is still in force. It is kept from its place in
- * the document, not appended, so it stays above the text it qualifies.
- *
- * `.onlyScreenreader` survives inside the kept fragments: unlike the `.sr-only`
- * pairs htmlToText drops as spoken duplicates, it is the only carrier of the
- * `§ n` section markers of a consolidated law.
- *
- * A page without `.documentContent` — every bare document route — is returned
- * as the identical string, so the far more common path is not re-serialised.
- */
-export function scopeRisContent(html: string): { html: string; pageTitle: string | null } {
-  // Fast path: bare RIS documents never carry `.documentContent`. Skipping
-  // `cheerio.load` avoids an extra full-document parse on the majority path
-  // (issue #103) — a class selector cannot match without the substring.
-  if (!html.includes('documentContent')) {
-    return { html, pageTitle: null };
-  }
-
-  const $ = cheerio.load(html);
-
-  if ($('.documentContent').length === 0) {
-    return { html, pageTitle: null };
-  }
-
-  // A union selector yields its matches in document order, which is what keeps
-  // the Warning above the text rather than behind it. Skip any match (whether a
-  // nested `.documentContent` or a `.document > .Warning` inside one) that
-  // already has a `.documentContent` ancestor, so an outer block's
-  // serialisation never duplicates an inner one (only sibling blocks have been
-  // observed on RIS, but the guard costs nothing and keeps the union
-  // idempotent).
-  const kept = $('.documentContent, .document > .Warning')
-    .filter((_, element) => $(element).parents('.documentContent').length === 0)
-    .map((_, element) => $.html(element))
-    .get();
-  const pageTitle = $('head > title').first().text().trim();
-
-  return { html: kept.join('\n'), pageTitle: pageTitle.length > 0 ? pageTitle : null };
+  return htmlContent ? readDocumentHtml(htmlContent, false).text : '';
 }
 
 // =============================================================================
@@ -520,11 +372,19 @@ export function formatDocument(
   metadata: DocumentMetadata,
   format: 'markdown' | 'json' = 'markdown',
 ): string {
+  return formatDocumentText(htmlToText(content), metadata, format);
+}
+
+export function formatDocumentText(
+  content: string,
+  metadata: DocumentMetadata,
+  format: 'markdown' | 'json',
+): string {
   if (format === 'json') {
     return JSON.stringify(
       {
         metadata,
-        content: htmlToText(content),
+        content,
       },
       null,
       2,
@@ -609,8 +469,7 @@ function formatDocumentMarkdown(content: string, metadata: DocumentMetadata): st
   lines.push('## Inhalt');
   lines.push('');
 
-  const cleanContent = htmlToText(content);
-  lines.push(cleanContent);
+  lines.push(content);
 
   return lines.join('\n');
 }
@@ -637,64 +496,6 @@ export interface OutlineEntry {
    * section: RIS gives both the same element and the same class.
    */
   span: number;
-}
-
-/** A heading as read from the markup, before it is located in the text. */
-interface SourceHeading {
-  level: number;
-  /** Display text: every line of the heading, joined by spaces. */
-  label: string;
-  /** Search key: the heading's first line, which is a line of its own in the text. */
-  key: string;
-}
-
-/**
- * Normalise a heading segment to the whitespace contract of {@link htmlToText}.
- *
- * Only spaces and tabs collapse — U+00A0 survives, because it does in the text
- * as well: RIS writes `§&#160;1295.`, and folding it here would make the label
- * `§ 1295.` and stop it matching its own line forever.
- */
-function normaliseHeadingSegment(segment: string): string {
-  return segment.replace(/[ \t]+/g, ' ').trim();
-}
-
-/**
- * Read the `h1`–`h6` elements of a RIS document in document order.
- *
- * The three preparation steps are the ones {@link htmlToText} performs, and all
- * three are load-bearing: without `.sr-only` removal a heading reads as its
- * visible and its spoken form glued together, and without `br` → `\n` the two
- * lines of the gazette masthead come out as one word.
- */
-function readSourceHeadings(html: string): SourceHeading[] {
-  const $ = cheerio.load(html);
-
-  $('script, style, head').remove();
-  $('.sr-only').remove();
-  $('br').replaceWith('\n');
-
-  const headings: SourceHeading[] = [];
-
-  $('h1, h2, h3, h4, h5, h6').each((_, element) => {
-    const segments = $(element)
-      .text()
-      .split('\n')
-      .map(normaliseHeadingSegment)
-      .filter((segment) => segment.length > 0);
-
-    if (segments.length === 0) {
-      return;
-    }
-
-    headings.push({
-      level: Number(element.tagName.slice(1)),
-      label: segments.join(' '),
-      key: segments[0],
-    });
-  });
-
-  return headings;
 }
 
 /** Offsets of every line of `text`, keyed by the line's trimmed content. */
@@ -732,7 +533,10 @@ export function extractOutline(html: string, text: string): OutlineEntry[] {
     return [];
   }
 
-  const headings = readSourceHeadings(html);
+  return locateHeadings(readDocumentHtml(html, false).headings, text);
+}
+
+export function locateHeadings(headings: SourceHeading[], text: string): OutlineEntry[] {
   if (headings.length === 0) {
     return [];
   }

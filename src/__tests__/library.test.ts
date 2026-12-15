@@ -58,11 +58,11 @@ describe('registerRisTools', () => {
     });
   });
 
-  it('registers all 13 tools with title, readOnlyHint and the legal notice', async () => {
+  it('registers all 14 tools with title, readOnlyHint and the legal notice', async () => {
     const client = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([...RIS_TOOL_NAMES].sort());
-    expect(RIS_TOOL_NAMES).toHaveLength(13);
+    expect(RIS_TOOL_NAMES).toHaveLength(14);
     for (const tool of tools) {
       expect(tool.title, tool.name).toBeTruthy();
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
@@ -92,7 +92,8 @@ describe('registerRisTools', () => {
       clientB.callTool(SEARCH),
       clientA.callTool(SEARCH),
     ]);
-    expect(a).toHaveBeenCalledTimes(2);
+    // The two calls on A share work. B still uses its own fetch.
+    expect(a).toHaveBeenCalledTimes(1);
     expect(b).toHaveBeenCalledTimes(1);
   });
 
@@ -157,4 +158,58 @@ describe('registerRisTools', () => {
     expect(result._meta?.[RIS_ERROR_META_KEY]).toBe('validation');
     expect(injected).not.toHaveBeenCalled();
   });
+});
+
+describe('HTTP search caching', () => {
+  it('only reuses a no-cache result after validation, including a change of freshness on 304', async () => {
+    const fetch = vi
+      .fn<Fetch>()
+      .mockResolvedValueOnce(
+        new Response(judikaturBody, { headers: { ETag: '"result"', 'Cache-Control': 'no-cache' } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, { status: 304, headers: { 'Cache-Control': 'max-age=120' } }),
+      )
+      .mockResolvedValueOnce(jsonResponse(judikaturBody));
+    const client = await connect({ fetch });
+    const first = await client.callTool(SEARCH);
+    expect(await client.callTool(SEARCH)).toEqual(first);
+    expect(fetch.mock.calls[1][1].headers).toMatchObject({ 'If-None-Match': '"result"' });
+    expect(await client.callTool(SEARCH)).toEqual(first);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await client.callTool({ ...SEARCH, arguments: { suchworte: 'Mietrecht' } });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await client.close();
+  });
+
+  it('does not store an invalid search body or a response marked no-store', async () => {
+    const headers = { 'Cache-Control': 'max-age=30' };
+    const fetch = vi
+      .fn<Fetch>()
+      .mockResolvedValueOnce(new Response('broken', { headers }))
+      .mockResolvedValueOnce(
+        new Response(judikaturBody, { headers: { 'Cache-Control': 'no-store, max-age=60' } }),
+      )
+      .mockResolvedValueOnce(new Response(judikaturBody, { headers }));
+    const client = await connect({ fetch });
+    expect((await client.callTool(SEARCH)).isError).toBe(true);
+    for (let i = 0; i < 3; i++) expect((await client.callTool(SEARCH)).isError).toBeFalsy();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await client.close();
+  });
+});
+
+it('bounds cached searches by entry count and response length', async () => {
+  const fetch = vi.fn<Fetch>(
+    async (url) =>
+      new Response(judikaturBody + (url.includes('large') ? ' '.repeat(50_000) : ''), {
+        headers: { 'Cache-Control': 'max-age=120' },
+      }),
+  );
+  const client = await connect({ fetch });
+  for (const suchworte of ['a', 'b', 'c', 'd', 'e', 'f', 'f', 'a', 'large', 'large']) {
+    await client.callTool({ ...SEARCH, arguments: { suchworte } });
+  }
+  expect(fetch).toHaveBeenCalledTimes(9);
+  await client.close();
 });

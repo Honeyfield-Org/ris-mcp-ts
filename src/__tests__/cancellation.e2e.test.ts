@@ -74,6 +74,7 @@ const TOOL_CALLS: [name: string, args: Record<string, unknown>][] = [
   ['ris_landesgesetzblatt', { suchworte: 'Novelle' }],
   ['ris_regierungsvorlagen', { suchworte: 'Regierungsvorlage' }],
   ['ris_dokument', { dokumentnummer: 'NOR40052761' }],
+  ['ris_dokumente', { dokumentnummern: ['NOR40052761'] }],
   ['ris_bezirke', { suchworte: 'Bescheid' }],
   ['ris_gemeinden', { suchworte: 'Verordnung' }],
   ['ris_sonstige', { applikation: 'Mrp', suchworte: 'Ministerrat' }],

@@ -6,16 +6,20 @@
  * date formatting, HTML processing, citation formatting, and response truncation.
  */
 
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
-import * as cheerio from 'cheerio';
+import * as parse5 from 'parse5';
 import { describe, it, expect, vi } from 'vitest';
 
-// `spy: true` keeps cheerio's real implementation for every test in this file
-// while letting the #103 tests assert whether `cheerio.load` was called.
-vi.mock('cheerio', { spy: true });
+// `spy: true` keeps parse5's real implementation for every test in this file
+// while letting the #103 tests assert whether `parse5.parse` was called.
+vi.mock('parse5', { spy: true });
 
+import { readDocumentHtml } from '../document-html.js';
 import {
+  formatDocumentText,
+  locateHeadings,
   formatDate,
   htmlToText,
   formatCitation,
@@ -1685,9 +1689,8 @@ describe('extractOutline with real RIS document HTML', () => {
   });
 
   it('should resolve a line break inside a gazette masthead', () => {
-    // `<h1>BUNDESGESETZBLATT<br/>FÜR DIE REPUBLIK ÖSTERREICH</h1>`: cheerio's
-    // .text() glues the two lines into one word, while the text path breaks
-    // them. Without br → \n the entry is lost.
+    // `<h1>BUNDESGESETZBLATT<br/>FÜR DIE REPUBLIK ÖSTERREICH</h1>`: both the
+    // heading label and body need the br boundary to preserve the jump target.
     const masthead = gazetteOutline[0];
 
     expect(masthead.label).toBe('BUNDESGESETZBLATT FÜR DIE REPUBLIK ÖSTERREICH');
@@ -1800,7 +1803,7 @@ describe('scopeRisContent (issue #94)', () => {
       expect(scoped.html).not.toContain('© 2026 Bundeskanzleramt');
 
       // …and at the text level, which is what reaches the reader and, unlike the
-      // markup above, cannot go quiet on an entity-encoding change in cheerio's
+      // markup above, cannot go quiet on an entity-encoding change in parse5's
       // re-serialisation. The unscoped page carries all three, so this bites.
       const full = htmlToText(gfHtml);
       expect(full).toContain('Zum Seitenanfang');
@@ -1916,12 +1919,12 @@ describe('scopeRisContent (issue #94)', () => {
       expect(scopeRisContent(fragment)).toEqual({ html: fragment, pageTitle: null });
     });
 
-    it('should skip cheerio.load when the HTML does not mention documentContent (issue #103)', () => {
+    it('should skip parse5.parse when the HTML does not mention documentContent (issue #103)', () => {
       const bareHtml = readFileSync(
         new URL('./fixtures/nor12019037-excerpt.html', import.meta.url),
         'utf8',
       );
-      const loadSpy = vi.mocked(cheerio.load);
+      const loadSpy = vi.mocked(parse5.parse);
 
       loadSpy.mockClear();
       const scoped = scopeRisContent(bareHtml);
@@ -1929,7 +1932,7 @@ describe('scopeRisContent (issue #94)', () => {
       expect(scoped).toEqual({ html: bareHtml, pageTitle: null });
       expect(loadSpy).not.toHaveBeenCalled();
 
-      // Control: a page carrying `.documentContent` still parses via cheerio.
+      // Control: a page carrying `.documentContent` still parses via parse5.
       scopeRisContent(gfHtml);
       expect(loadSpy).toHaveBeenCalledTimes(1);
     });
@@ -1937,12 +1940,12 @@ describe('scopeRisContent (issue #94)', () => {
     it('should pass through unchanged when documentContent appears only in text, not as a class', () => {
       const html =
         '<html><body><p>Die Klasse documentContent kommt hier nicht vor.</p></body></html>';
-      const loadSpy = vi.mocked(cheerio.load);
+      const loadSpy = vi.mocked(parse5.parse);
 
       loadSpy.mockClear();
       const scoped = scopeRisContent(html);
 
-      // The substring prefilter lets this through to cheerio, which finds no
+      // The substring prefilter lets this through to parse5, which finds no
       // `.documentContent` element and returns the identical string untouched.
       expect(loadSpy).toHaveBeenCalledTimes(1);
       expect(scoped.html).toBe(html);
@@ -1970,4 +1973,21 @@ describe('scopeRisContent (issue #94)', () => {
       expect(text).not.toContain('Site Chrome');
     });
   });
+});
+
+// Digests from the original three-stage Cheerio renderer on 1660db1.
+// Include labels, spans and offsets as well as every character of the Markdown.
+it.each([
+  ['bgbla-2012-ii-371-excerpt', '7ddca5c270030771e75471732c35e45b75d5b5fe708e4ed6f4460d05500df679'],
+  ['dokumentwxe-nor-excerpt', '643bd996103a0a30c56f056de6a63d0f61fc001795367b1c933621e16c38faf3'],
+  ['gf-dsg-excerpt', '6fd74d99e17382efcfeb67496fc91e29e44073846df4c16d21585e3c31972b63'],
+  ['nor12019037-excerpt', '9714b5c2285e2ac683ed8661ffb2fd6f33bb6f9c93abae35953a7b67bf6997e7'],
+])('preserves the full rendering of %s with one parse', (name, digest) => {
+  vi.mocked(parse5.parse).mockClear();
+  const raw = readFileSync(new URL('./fixtures/' + name + '.html', import.meta.url), 'utf8');
+  const parsed = readDocumentHtml(raw);
+  const text = formatDocumentText(parsed.text, { titel: parsed.pageTitle ?? 'Test' }, 'markdown');
+  const outline = locateHeadings(parsed.headings, text);
+  expect(parse5.parse).toHaveBeenCalledTimes(1);
+  expect(createHash('sha256').update(JSON.stringify({ text, outline })).digest('hex')).toBe(digest);
 });

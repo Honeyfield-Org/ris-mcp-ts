@@ -57,6 +57,7 @@ describe('registered tool metadata', () => {
     'ris_regierungsvorlagen',
     'ris_dokument',
     'ris_dokument_abschnitt',
+    'ris_dokumente',
     'ris_bezirke',
     'ris_gemeinden',
     'ris_sonstige',
@@ -64,8 +65,8 @@ describe('registered tool metadata', () => {
     'ris_verordnungen',
   ];
 
-  it('should register all 13 RIS tools', () => {
-    expect(Object.keys(registeredTools)).toHaveLength(13);
+  it('should register all 14 RIS tools', () => {
+    expect(Object.keys(registeredTools)).toHaveLength(14);
     for (const name of expectedToolNames) {
       expect(registeredTools).toHaveProperty(name);
     }

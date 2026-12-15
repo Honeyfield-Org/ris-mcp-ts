@@ -18,6 +18,7 @@ pnpm run build           # Compile TypeScript (runs typecheck first)
 pnpm run gen:ui          # Build the widget bundles → src/generated/<widget>-html.ts
 pnpm start               # Run compiled version (stdio)
 pnpm run start:http      # Run HTTP server (Streamable HTTP transport)
+pnpm run bench           # Offline MCP benchmark with fixed latency and request counts
 pnpm run check           # typecheck + lint + format:check + test + test:ui
 ```
 
@@ -29,7 +30,7 @@ generated sources are never stale; you rarely call it by hand.
 ## Testing
 
 ```bash
-pnpm test                # Server unit tests (1149 tests, 24 files) — node env
+pnpm test                # Server unit tests (1182 tests, 25 files) — node env
 pnpm run test:ui         # Widget tests under ui/ (452 tests, 10 files) — jsdom env
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report
@@ -134,8 +135,12 @@ src/
 ├── types.ts           # Zod schemas + TypeScript types
 ├── facets.ts          # Zod-free vocabulary shared with the widget (see Key Patterns)
 ├── parser.ts          # JSON parsing and response normalization
-├── formatting.ts      # Output formatting (markdown/json), truncation, chunking, outline, page scoping
-├── document-loader.ts # Shared resolve+fetch+scope+format path for the two document tools
+├── formatting.ts      # Output formatting (markdown/json), truncation, chunking, outline offsets
+├── document-loader.ts # Shared resolve+fetch+format path for the three document tools
+├── document-html.ts   # One parse5 tree for scoping, headings and text
+├── document-service.ts # Per-registration document concurrency, freshness and viewer snapshots
+├── http-cache.ts      # HTTP freshness, validators and bounded search pages
+├── singleflight.ts    # Concurrent requests share work until the last waiter cancels
 ├── document-cache.ts  # Bounded LRU cache backing the viewer's chunk tool
 ├── helpers.ts         # Shared helper functions for tool handlers
 ├── structured-search.ts # Search tools' structuredContent: lean projection + character budget with page-size downgrade (#106)
@@ -151,7 +156,8 @@ src/
 │   ├── bundesgesetzblatt.ts
 │   ├── landesgesetzblatt.ts
 │   ├── regierungsvorlagen.ts
-│   ├── dokument.ts    # Full document retrieval (largest handler)
+│   ├── dokument.ts    # Full document retrieval
+│   ├── dokumente.ts   # Ordered batch excerpts, no widget
 │   ├── dokument-abschnitt.ts  # Chunk tool for the document viewer (app-only)
 │   ├── bezirke.ts
 │   ├── gemeinden.ts
@@ -268,8 +274,8 @@ error instead of producing a missing export.
 
 Each tool lives in `src/tools/<name>.ts` and exports a `register<Name>Tool(server)` function. Pattern:
 
-1. The 11 search tools and `ris_dokument` register with `registerAppTool(server, name, { title, description, inputSchema, outputSchema, annotations, _meta }, handler)` from `@modelcontextprotocol/ext-apps/server` — same config object as `server.registerTool()` plus a `_meta` from `src/widgets.ts` that points the tool at its widget: `SEARCH_WIDGET_META` → Trefferliste, `VIEWER_WIDGET_META` → document viewer. `ris_dokument` declares `DocumentOutputShape` rather than the search shape (see below); the wrapper only touches the descriptor. `ris_dokument_abschnitt` uses plain `server.registerTool()` because it sets no `resourceUri` — it feeds the viewer that is already open. The deprecated `server.tool(...)` overload is no longer used.
-2. `title` is a German display name, `description`/`inputSchema` are English. `annotations` is `{ readOnlyHint: true, openWorldHint: true, destructiveHint: false }` on **all 13** tools — `destructiveHint` is spec-redundant once `readOnlyHint` is true, but OpenAI lists it as a required annotation for app submissions; do not drop it as noise.
+1. The 11 search tools and `ris_dokument` register with `registerAppTool(server, name, { title, description, inputSchema, outputSchema, annotations, _meta }, handler)` from `@modelcontextprotocol/ext-apps/server` — same config object as `server.registerTool()` plus a `_meta` from `src/widgets.ts` that points the tool at its widget: `SEARCH_WIDGET_META` → Trefferliste, `VIEWER_WIDGET_META` → document viewer. `ris_dokument` declares `DocumentOutputShape` rather than the search shape (see below); the wrapper only touches the descriptor. `ris_dokument_abschnitt` uses plain `server.registerTool()` because it sets no `resourceUri` — it feeds the viewer that is already open. `ris_dokumente` also uses plain `registerTool()` for its text and structured list. The deprecated `server.tool(...)` overload is no longer used.
+2. `title` is a German display name, `description`/`inputSchema` are English. `annotations` is `{ readOnlyHint: true, openWorldHint: true, destructiveHint: false }` on **all 14** tools — `destructiveHint` is spec-redundant once `readOnlyHint` is true, but OpenAI lists it as a required annotation for app submissions; do not drop it as noise.
 3. Search tools declare `SearchResultOutputShape` (types.ts) as `outputSchema`; successful results carry the parsed result — projected to `StructuredDocumentSchema` and fitted into the structured-content budget by `fitStructuredSearchPage()` (structured-search.ts) — plus the `query` echo as `structuredContent` (emitted centrally in `executeSearchTool()`), error results (`isError: true`) carry none. `executeSearchTool()` takes the echo from `buildQueryEcho(toolName, args)` as a required argument, so a new search tool cannot silently ship without pagination support.
 4. For `limit`/`seite`, reuse `LimitSchema`/`SeiteSchema` from `types.ts` instead of raw `z.number()`
 5. Use `helpers.ts` functions: `hasAnyParam()`, `buildBaseParams()`, `addOptionalParams()`, `executeSearchTool()`
@@ -329,17 +335,12 @@ Seitenanfang“, the Bundeskanzleramt copyright line). Unscoped, the reader gets
 the navigation first and the law somewhere below it, and the outline offers the
 chrome headings — „Über diese Seite“ — as jump targets (#94).
 
-`scopeRisContent()` (formatting.ts) keeps `.documentContent` plus
-`.document > .Warning` as one union selector, so the matches stay in document
-order, and reads `head > title` as the page title. It is applied **once**, in
-`document-loader.ts` after both fetch strategies have converged, so the text,
-the HTML the outline is extracted from and the chunk cache all describe the same
-document — a second pass anywhere else would scope an already scoped fragment.
-A page without `.documentContent`, which is every bare-document route, comes
-back as the identical string rather than re-serialised — and skips
-`cheerio.load()` completely via an `includes('documentContent')` prefilter
-(#103). Nested matches inside an outer `.documentContent` are filtered out so
-the union stays idempotent. The page title replaces
+`readDocumentHtml()` in `document-html.ts` parses once after the fetch paths
+converge in `document-loader.ts`. On pages containing `documentContent` it
+selects outer `.documentContent` blocks and `.document > .Warning` in document
+order and reads `head > title`. Text and heading labels come from the same
+nodes. The HTML-only helper `scopeRisContent()` uses the same selection and
+returns bare HTML unchanged without parsing it (#103). The page title replaces
 `metadata.titel` only in the url branch (`titelIsInputUrl`), where the URL was
 the only name available: the search branch takes its title from the API and the
 number branch uses the Dokumentnummer, an identifier the caller can use again.
@@ -541,7 +542,7 @@ every §-line is a citation of a *foreign* law.
 **The `resources` capability is now part of the initialize handshake.** The
 first registered resource switches it on for every client, including those that
 will never render anything. Accepted deliberately: non-UI clients ignore the
-capability and the text path of all 13 tools is unchanged.
+capability and the text path of all 14 tools is unchanged.
 
 **CSP lives on the resource, not on the tool.** `McpUiToolMeta` types `csp` and
 `permissions` as `never` because hosts read the policy from the `resources/read`
@@ -651,13 +652,13 @@ Direct pushes to main are blocked — version-bump commits go through a PR as we
 - Origin validation middleware on `/mcp`: requests without an Origin header pass (non-browser MCP clients); a present Origin must be in the `ALLOWED_ORIGINS` env var (comma-separated, exact match) or the request gets 403. Unset = no browser origin allowed (server-to-server default). Configured in the compose file on the host, not in this repo.
 - Dockerfile uses `HUSKY=0` env + `--frozen-lockfile` for production pnpm install
 
-## MCP Tools (13)
+## MCP Tools (14)
 
 Each tool has a German `title`, an English `description`/schema and
 `annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false }`
-(all 13 are read-only against an external API). Numeric `limit`/`seite` params
+(all 14 are read-only against an external API). Numeric `limit`/`seite` params
 are validated by the shared `LimitSchema` (10/20/50/100) and `SeiteSchema` (≥1).
-Every tool except `ris_dokument` and `ris_dokument_abschnitt` is a *search* tool:
+Every tool except `ris_dokument`, `ris_dokumente` and `ris_dokument_abschnitt` is a *search* tool:
 those 11 declare
 `SearchResultOutputShape` as `outputSchema` and carry the widget `_meta` (see
 [MCP Apps](#mcp-apps-trefferliste-and-viewer-widgets)).
@@ -699,12 +700,12 @@ and the model there reads the text block, not the structured payload
 (reporter measurement 2026-09-04). `LimitSchema`'s description is the model's
 cost signal for `limit`.
 
-Both document tools declare an `outputSchema` whose payload *carries the
+The three document tools declare an `outputSchema` whose payload *carries the
 document text itself*. That is what makes it safe: clients may treat the text
 block as a mere serialization of `structuredContent` and render only the latter,
 which in v1.3.0 made the document text disappear behind metadata — a
 text-carrying payload cannot lose it by construction (see DECISIONS.md).
-`ris_dokument`'s `structuredContent.text` is byte-identical to its text block,
+`ris_dokument`'s `structuredContent.text` is identical to its text block before the attribution footer,
 alongside `total_length`, `dokumentnummer?`, `source_url?` and an optional
 `outline`. It carries no `next_offset`: the text block is truncated with a
 German notice appended, so its length is not an offset into the document. The
@@ -722,6 +723,7 @@ in every client.
 | `ris_landesgesetzblatt` | State Law Gazettes | /Landesrecht |
 | `ris_regierungsvorlagen` | Government Bills | /Sonstige |
 | `ris_dokument` | Full document text; a rendered RIS website page is scoped to the document it displays (see [Rendered RIS pages](#rendered-ris-pages-scoperiscontent)) | Direct URL + fallback |
+| `ris_dokumente` | Ordered excerpts of 1–10 document numbers, four concurrent loads per registration, 25k shared character budget | same loader as `ris_dokument` |
 | `ris_dokument_abschnitt` | One section of an open document, by character offset; app-only (`_meta.ui.visibility: ["app"]`), feeds the document viewer widget | cache, else same path as `ris_dokument` |
 | `ris_bezirke` | District authority decisions | /Bezirke |
 | `ris_gemeinden` | Municipal law | /Gemeinden |

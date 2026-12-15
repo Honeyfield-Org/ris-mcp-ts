@@ -29,6 +29,8 @@ export interface DocumentCache {
   get(key: string): CachedDocument | undefined;
   /** `alias` is the resolved content URL; ignored when equal to `key`. */
   set(key: string, value: CachedDocument, alias?: string): void;
+  /** Invalidate an old rendering when the upstream switches to no-store. */
+  delete?(key: string): void;
   /** Live entries — for tests and diagnostics. */
   readonly size: number;
   /** Characters currently held — the bound that actually matters. */
@@ -154,6 +156,10 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
         }
         drop(oldest);
       }
+    },
+
+    delete(key: string): void {
+      drop(aliases.get(key) ?? key);
     },
 
     get size(): number {

@@ -8,10 +8,10 @@
  * proves the payload round-trips and matches the declaration — a mismatch
  * surfaces as a thrown McpError.
  *
- * The two document tools declare a different shape rather than none: their
+ * The three document tools declare document-specific shapes. Their
  * structured payload *is* the document text, so the client that renders
  * `structuredContent` in place of the text block — the v1.3.0 finding — shows
- * the same document. Neither emits anything but text blocks: a `resource_link`
+ * the same document. All three emit text blocks only. a `resource_link`
  * on `ris_dokument` was measured to cost the widget its tool-result event in
  * claude.ai entirely (#52), and the URL it carried lives on in the text block
  * and in `structuredContent.source_url`.
@@ -121,11 +121,11 @@ describe('tool output schema declarations', () => {
   it('should declare an outputSchema on every search tool', async () => {
     const { tools } = await client.listTools();
 
-    expect(tools).toHaveLength(13);
-    // Both document tools are excluded: they declare a document shape rather
+    expect(tools).toHaveLength(14);
+    // All document tools are excluded: they declare a document shape rather
     // than a result list.
     const searchTools = tools.filter(
-      (tool) => tool.name !== 'ris_dokument' && tool.name !== 'ris_dokument_abschnitt',
+      (tool) => !['ris_dokument', 'ris_dokumente', 'ris_dokument_abschnitt'].includes(tool.name),
     );
     expect(searchTools).toHaveLength(11);
     for (const tool of searchTools) {

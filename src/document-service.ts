@@ -1,0 +1,110 @@
+import { isAllowedUrl } from './client.js';
+import type { CachedDocument, DocumentCache } from './document-cache.js';
+import { loadDocument, type LoadDocumentArgs, type LoadDocumentResult } from './document-loader.js';
+import type { RisStats } from './fetch-context.js';
+import type { CachePolicy } from './http-cache.js';
+import { SingleFlight } from './singleflight.js';
+
+/** Per registration. Never share pending requests or HTTP validators across hosts. */
+export class DocumentService {
+  private readonly pending = new SingleFlight<LoadDocumentResult>(() => this.stats.joined++);
+  private readonly policies = new WeakMap<CachedDocument, { key: string; policy: CachePolicy }>();
+
+  // Share the four slots across overlapping batches and individual calls.
+  private active = 0;
+  private readonly queue = new Set<() => void>();
+
+  private async acquire(signal: AbortSignal): Promise<void> {
+    if (this.active < 4) {
+      this.active++;
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const wake = (): void => {
+        signal.removeEventListener('abort', cancel);
+        resolve();
+      };
+      const cancel = (): void => {
+        this.queue.delete(wake);
+        reject(signal.reason);
+      };
+      this.queue.add(wake);
+      signal.addEventListener('abort', cancel, { once: true });
+    });
+  }
+
+  private release(): void {
+    const next = this.queue.values().next().value;
+    if (next) {
+      this.queue.delete(next);
+      next();
+    } else this.active--;
+  }
+
+  constructor(
+    private readonly cache: DocumentCache,
+    private readonly stats: RisStats,
+  ) {}
+
+  async load(
+    args: LoadDocumentArgs,
+    signal: AbortSignal,
+    mode: 'open' | 'section' = 'open',
+  ): Promise<LoadDocumentResult> {
+    signal.throwIfAborted();
+    const { dokumentnummer, url, responseFormat } = args;
+    const cacheKey = dokumentnummer || url;
+    if (!cacheKey || (url && !isAllowedUrl(url))) return loadDocument(args, signal);
+    // Number and URL calls render different headers even for the same HTML.
+    // The viewer alone may cross aliases: it needs the original string.
+    const key = JSON.stringify([dokumentnummer, url, responseFormat]);
+    let cached: CachedDocument | undefined;
+    if (responseFormat === 'markdown') {
+      try {
+        cached = this.cache.get(cacheKey);
+      } catch (error) {
+        console.error('Dokument-Cache konnte nicht gelesen werden:', error);
+      }
+    }
+    const match = cached && this.policies.get(cached);
+    const previous =
+      cached && match?.key === key ? { document: cached, policy: match.policy } : undefined;
+    if (
+      cached &&
+      ((mode === 'section' && (!url || cached.sourceUrl === url)) ||
+        (previous && previous.policy.freshUntil > Date.now()))
+    ) {
+      this.stats.documentHits++;
+      return { success: true, document: cached };
+    }
+    return this.pending.run(key, signal, async (shared) => {
+      await this.acquire(shared);
+      let result: LoadDocumentResult;
+      try {
+        shared.throwIfAborted();
+        this.stats.documentMisses++;
+        result = await loadDocument(args, shared, previous);
+      } finally {
+        this.release();
+      }
+      shared.throwIfAborted();
+      if (result.success && responseFormat === 'markdown') {
+        const { document, policy } = result;
+        if (document === previous?.document) this.stats.revalidated++;
+        try {
+          if (policy?.noStore) {
+            this.cache.delete?.(cacheKey);
+            this.cache.delete?.(document.sourceUrl);
+          } else {
+            if (policy) this.policies.set(document, { key, policy });
+            this.cache.set(cacheKey, document, document.sourceUrl);
+          }
+        } catch (error) {
+          // A broken host cache must not lose a successfully rendered document.
+          console.error('Dokument-Cache konnte nicht befuellt werden:', error);
+        }
+      }
+      return result;
+    });
+  }
+}

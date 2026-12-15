@@ -19,7 +19,12 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { ATTRIBUTION, ATTRIBUTION_BLOCK, LEGAL_NOTICE } from './attribution.js';
 import { createDocumentCache, type DocumentCache } from './document-cache.js';
-import { runWithFetch, type FetchLike } from './fetch-context.js';
+import {
+  createFetchContext,
+  fetchContext,
+  type FetchLike,
+  type RisStats,
+} from './fetch-context.js';
 import { registerToolsOn } from './tools/index.js';
 
 export {
@@ -32,7 +37,7 @@ export {
 } from './attribution.js';
 export { RISAPIError, RISParsingError, RISTimeoutError } from './client.js';
 export { createDocumentCache, type CachedDocument, type DocumentCache } from './document-cache.js';
-export type { FetchLike } from './fetch-context.js';
+export { createRisStats, type RisStats, type FetchLike } from './fetch-context.js';
 export { RIS_ERROR_META_KEY, type RisErrorKind } from './helpers.js';
 
 export const RIS_TOOL_NAMES = [
@@ -44,6 +49,7 @@ export const RIS_TOOL_NAMES = [
   'ris_regierungsvorlagen',
   'ris_dokument',
   'ris_dokument_abschnitt',
+  'ris_dokumente',
   'ris_bezirke',
   'ris_gemeinden',
   'ris_sonstige',
@@ -60,6 +66,7 @@ export type ToolHandler = (args: unknown, extra: unknown) => Promise<CallToolRes
 
 export interface RisToolOptions {
   fetch?: FetchLike;
+  stats?: RisStats;
   wrapHandler?: (toolName: string, handler: ToolHandler) => ToolHandler;
   documentCache?: DocumentCache;
 }
@@ -106,6 +113,7 @@ export function withAttribution(
 
 /** Registers all RIS tools and their widget resources on `server`. */
 export function registerRisTools(server: McpServer, options: RisToolOptions = {}): void {
+  const context = createFetchContext(options.fetch, options.stats);
   const register = server.registerTool.bind(server) as (
     name: string,
     config: ToolConfig,
@@ -116,7 +124,7 @@ export function registerRisTools(server: McpServer, options: RisToolOptions = {}
       if (prop !== 'registerTool') return Reflect.get(target, prop, receiver);
       return (name: string, config: ToolConfig, handler: ToolHandler): unknown => {
         const base: ToolHandler = (args, extra) =>
-          runWithFetch(options.fetch, async () =>
+          fetchContext.run(context, async () =>
             withAttribution(await handler(args, extra), { textBlock: !UNCOUNTED.has(name) }),
           );
         const wrapped = options.wrapHandler ? options.wrapHandler(name, base) : base;
@@ -127,5 +135,5 @@ export function registerRisTools(server: McpServer, options: RisToolOptions = {}
       };
     },
   });
-  registerToolsOn(proxy, options.documentCache ?? createDocumentCache());
+  registerToolsOn(proxy, options.documentCache ?? createDocumentCache(), context.stats);
 }

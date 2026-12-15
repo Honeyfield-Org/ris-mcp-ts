@@ -6,15 +6,9 @@ import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
-import type { DocumentCache } from '../document-cache.js';
-import { loadDocument } from '../document-loader.js';
-import {
-  CHARACTER_LIMIT,
-  extractOutline,
-  truncateResponse,
-  type OutlineEntry,
-} from '../formatting.js';
-import { createErrorResponse, createRisErrorResponse } from '../helpers.js';
+import type { DocumentService } from '../document-service.js';
+import { CHARACTER_LIMIT, truncateResponse, type OutlineEntry } from '../formatting.js';
+import { createErrorResponse, createRisErrorResponse, RIS_ERROR_META_KEY } from '../helpers.js';
 import { DocumentOutputShape } from '../types.js';
 import { VIEWER_WIDGET_META } from '../widgets.js';
 
@@ -30,7 +24,7 @@ import { VIEWER_WIDGET_META } from '../widgets.js';
  */
 const OUTLINE_BUDGET = CHARACTER_LIMIT / 4;
 
-export function registerDokumentTool(server: McpServer, cache: DocumentCache): void {
+export function registerDokumentTool(server: McpServer, documents: DocumentService): void {
   // registerAppTool only normalises the UI metadata on the descriptor — it
   // mirrors `_meta.ui.resourceUri` onto the legacy flat key — and passes the
   // handler through untouched. The response below is unchanged by it, which
@@ -69,48 +63,26 @@ Note: For long documents, content may be truncated. Use specific searches to nar
       const { dokumentnummer, url: inputUrl, response_format } = args;
 
       try {
-        const loaded = await loadDocument(
+        const loaded = await documents.load(
           { dokumentnummer, url: inputUrl, responseFormat: response_format },
           extra.signal,
         );
 
         if (!loaded.success) {
-          return createErrorResponse(loaded.error);
+          return {
+            ...createErrorResponse(loaded.error),
+            _meta: { [RIS_ERROR_META_KEY]: loaded.kind },
+          };
         }
 
-        const { text, html, contentUrl } = loaded.document;
-
-        // Offsets in an outline address the markdown rendering, and the viewer
-        // shows a rail only for a document too long for one response — so the
-        // outline is worth carrying in exactly that case, within the budget
-        // above, and is dead payload in every other.
+        const { text, outline: extracted, sourceUrl: contentUrl } = loaded.document;
         let outline: OutlineEntry[] | undefined;
-
-        // Hand the viewer the very string this response was cut from, so its
-        // first chunk call is a hit and its offsets address the text the reader
-        // is looking at. Only the markdown rendering: the JSON one has a
-        // completely different character distribution.
-        if (response_format === 'markdown') {
-          try {
-            const extracted = extractOutline(html, text);
-            if (
-              text.length > CHARACTER_LIMIT &&
-              JSON.stringify(extracted).length <= OUTLINE_BUDGET
-            ) {
-              outline = extracted;
-            }
-
-            cache.set(
-              dokumentnummer ?? contentUrl,
-              { text, outline: extracted, sourceUrl: contentUrl },
-              contentUrl,
-            );
-          } catch (e) {
-            // The text path is mandatory: a failed cache write costs a later
-            // cache miss and nothing else, so it must never turn a document that
-            // was fetched successfully into an error response.
-            console.error('Dokument-Cache konnte nicht befuellt werden:', e);
-          }
+        if (
+          response_format === 'markdown' &&
+          text.length > CHARACTER_LIMIT &&
+          JSON.stringify(extracted).length <= OUTLINE_BUDGET
+        ) {
+          outline = extracted;
         }
 
         const result = truncateResponse(text);
