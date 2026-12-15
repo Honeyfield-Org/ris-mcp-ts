@@ -13,6 +13,8 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import express from 'express';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
+import { SessionRateLimitError } from './client.js';
+import type { FetchLike } from './fetch-context.js';
 import { registerAllTools } from './tools/index.js';
 import { VERSION } from './version.js';
 
@@ -79,14 +81,22 @@ export function validateOrigin(req: Request, res: Response, next: NextFunction):
 // client IP nor create an entry in its store.
 app.use('/mcp', validateOrigin);
 
-// Rate limiting: MCP-specific. Most requests trigger an upstream RIS API call,
-// but the document viewer's `ris_dokument_abschnitt` does not — it pages through
-// a cached string, so its calls cost no RIS request at all. The limit stays at
-// 60 regardless, because it is nowhere near binding for a viewer session; the
-// measurement behind that is the dated #51 entry in DECISIONS.md. Should a
-// widget ever page eagerly enough to reach it, the fix is a second bucket keyed
-// on the tool name rather than a higher global limit — a cache miss still costs
-// a RIS request, so that bucket could not be unbounded either.
+// A single batch can trigger ten direct loads, ten fallback searches and ten
+// content downloads, plus retries and redirects. Charge each fetch at dispatch,
+// after the cache and SingleFlight. Each HTTP registration owns its own window.
+function createSessionFetch(): FetchLike {
+  const starts: number[] = [];
+  return async (url, init) => {
+    init.signal?.throwIfAborted();
+    const now = Date.now();
+    while (starts.length && starts[0] <= now - 60_000) starts.shift();
+    if (starts.length >= 60) throw new SessionRateLimitError();
+    starts.push(now);
+    return fetch(url, init);
+  };
+}
+
+// The incoming limit also covers calls served entirely from the viewer cache.
 export const mcpLimiter = rateLimit({
   windowMs: 60_000,
   max: 60,
@@ -216,7 +226,7 @@ app.post('/mcp', async (req: Request, res: Response) => {
   });
   const server = new McpServer({ name: 'ris-mcp', version: VERSION });
 
-  registerAllTools(server);
+  registerAllTools(server, { fetch: createSessionFetch() });
 
   transport.onclose = (): void => {
     if (transport.sessionId) {

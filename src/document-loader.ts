@@ -35,7 +35,7 @@ import type { NormalizedSearchResults } from './types.js';
 
 export type LoadDocumentResult =
   | { success: true; document: CachedDocument; policy?: CachePolicy }
-  | { success: false; error: string; kind: 'validation' | 'client' | 'upstream' };
+  | { success: false; error: string; kind: 'validation' | 'client' | 'upstream' | 'timeout' };
 
 export interface PreviousDocument {
   document: CachedDocument;
@@ -158,7 +158,7 @@ export async function loadDocument(
         if (findResult.error === 'no_documents') {
           return {
             success: false,
-            kind: 'client',
+            kind: directResult.kind,
             error:
               `**Fehler:** Kein Dokument mit der Nummer \`${dokumentnummer}\` gefunden.\n\n` +
               `Direkter Abruf: ${directError}\n` +
@@ -169,7 +169,7 @@ export async function loadDocument(
         } else {
           return {
             success: false,
-            kind: 'client',
+            kind: directResult.kind,
             error:
               `**Fehler:** Dokument \`${dokumentnummer}\` nicht gefunden.\n\n` +
               `Direkter Abruf: ${directError}\n` +

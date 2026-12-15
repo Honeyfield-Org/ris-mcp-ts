@@ -10,7 +10,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { type DocumentCache } from '../document-cache.js';
 import { DocumentService } from '../document-service.js';
 import type { RisStats } from '../fetch-context.js';
-import { registerRisTools } from '../library.js';
+import { registerRisTools, type RisToolOptions } from '../library.js';
 import { registerWidgetResources } from '../widgets.js';
 
 import { registerBezirkeTool } from './bezirke.js';
@@ -36,8 +36,8 @@ import { registerVerordnungenTool } from './verordnungen.js';
  * session on HTTP, where `http.ts` builds a fresh `McpServer` per session, and
  * one per process on stdio, where `server.ts` builds exactly one.
  */
-export function registerAllTools(server: McpServer): void {
-  registerRisTools(server);
+export function registerAllTools(server: McpServer, options?: RisToolOptions): void {
+  registerRisTools(server, options);
 }
 
 /** Registers the tools on `server` with `documentCache`; `library.ts` passes its proxy. */

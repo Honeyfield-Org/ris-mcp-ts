@@ -89,6 +89,7 @@ export function registerDokumenteTool(server: McpServer, documents: DocumentServ
           const loaded = await documents.load(
             { dokumentnummer, responseFormat: 'markdown' },
             extra.signal,
+            'batch',
           );
           if (!loaded.success) return failure(dokumentnummer, loaded.kind, loaded.error, budget);
           const { text, sourceUrl } = loaded.document;

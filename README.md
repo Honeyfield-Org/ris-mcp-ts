@@ -642,14 +642,23 @@ including cache hits. A batch counts as one tool call and can request up to ten 
 
 - Four document loads can run at once across batches, single calls and viewer misses. Identical
   pending lookups share a request. Cancelling one caller leaves the others running.
-- The viewer retains the original Markdown and offsets for up to ten minutes, ten documents or
-  one million text characters. Reopening a document also requires matching inputs and HTTP freshness.
-  JSON renderings stay out of the viewer cache. Custom caches can implement `delete(key)` to
-  invalidate old snapshots when a response changes to `no-store`.
+- The HTTP server limits incoming MCP requests to 60 per minute and separately allows 60 RIS fetch
+  calls per session in any 60 seconds. A batch of ten can require 30 fetches before retries and
+  redirects. Cache hits cost no fetches. If the budget runs out, the batch retains successful items
+  and reports errors for any remaining downloads. Library hosts can enforce their own limits through
+  the `fetch` hook. The HTTP limits do not apply to stdio.
+- The viewer keeps the original Markdown and offsets for ten minutes from the last successful open,
+  subject to a shared limit of ten documents and one million text characters. Reopening renews the
+  paging window without extending HTTP freshness. Batch entries use spare capacity and are evicted
+  first. Custom caches can opt into batch writes via `setBatch(key, value, alias)` and implement
+  `delete(key)` to invalidate old snapshots on `no-store`. JSON renderings stay out of this cache.
 - Explicit `max-age` allows reuse within the local limits. A stale response with an ETag can be
   checked via `If-None-Match`. Without a usable validator a stale result requires a new download.
   Search pages are limited to five entries of at most 50,000 characters each, with at most 60 seconds
   of freshness. Responses marked `no-store` are never saved.
+- The Bundesrecht search tested on 2026-12-15 returned `Cache-Control: no-cache` and
+  `Pragma: no-cache` without an ETag. With these headers, each subsequent search needs a new
+  download. Simultaneous identical searches still share one request.
 - The optional stats object counts `upstreamRequests` (including retries and redirects), `joined`
   (callers sharing pending work), `searchHits`, `documentHits`, `documentMisses` (loads started)
   and `revalidated` (HTTP 304 responses).

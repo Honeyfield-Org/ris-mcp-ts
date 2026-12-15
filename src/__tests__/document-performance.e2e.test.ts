@@ -10,6 +10,7 @@ import { CHARACTER_LIMIT } from '../formatting.js';
 import {
   createDocumentCache,
   createRisStats,
+  RIS_ERROR_META_KEY,
   registerRisTools,
   type FetchLike,
   type RisStats,
@@ -64,6 +65,82 @@ describe('document cache and validators', () => {
     time = 101;
     await client.callTool(open);
     expect(stats.upstreamRequests).toBe(2);
+  });
+
+  it('renews the paging window only when reopening a fresh document', async () => {
+    let time = 0;
+    const cache = createDocumentCache({ now: () => time, ttlMs: 100 });
+    const { client, stats } = await session(async () => fresh(), cache);
+    await client.callTool(open);
+    time = 90;
+    await client.callTool(open);
+    time = 101;
+    await client.callTool(chunk);
+    await client.callTool(batch(id));
+    expect(stats.upstreamRequests).toBe(1);
+    time = 191;
+    expect(cache.get(id)).toBeUndefined();
+  });
+
+  it('never extends HTTP freshness when renewing the viewer window', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    try {
+      const { client, stats } = await session(async () => fresh());
+      await client.callTool(open);
+      clock.mockReturnValue(590_000);
+      await client.callTool(open);
+      expect(stats.upstreamRequests).toBe(1);
+      clock.mockReturnValue(601_000);
+      await client.callTool(open);
+      expect(stats.upstreamRequests).toBe(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([{ maxEntries: 2 }, { maxChars: 3000 }])(
+    'keeps viewers ahead of batch entries under pressure (%j)',
+    async (options) => {
+      const cache = createDocumentCache(options);
+      const { client, stats } = await session(async () => fresh('x'.repeat(1000)), cache);
+      await client.callTool(open);
+      await client.callTool(batch(...ids.filter((n) => n !== id), 'NOR12019040'));
+      expect(cache.get(url)).toBeDefined();
+      await client.callTool(chunk);
+      await client.callTool(batch('NOR12019040'));
+      expect(stats.upstreamRequests).toBe(11);
+      expect(cache.size).toBe(2);
+    },
+  );
+
+  it('protects the original viewer offsets when a batch finds a newer version by number', async () => {
+    const fetch = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(new Response('Original'))
+      .mockResolvedValueOnce(fresh('Neue Fassung'));
+    const { client } = await session(fetch);
+    await client.callTool(byUrl);
+    expect((await client.callTool(batch(id))).structuredContent).toMatchObject({
+      documents: [{ text: expect.stringContaining('Neue Fassung') }],
+    });
+    expect(
+      (await client.callTool({ ...chunk, arguments: { url } })).structuredContent,
+    ).toMatchObject({
+      text: expect.stringContaining('Original'),
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('promotes a batch load when a viewer joins in flight', async () => {
+    const cache = createDocumentCache({ maxEntries: 1 });
+    const { client, stats } = await session(async () => {
+      await delay(5);
+      return fresh();
+    }, cache);
+    await Promise.all([client.callTool(batch(id)), client.callTool(open)]);
+    await client.callTool(batch(ids[0]));
+    await client.callTool(chunk);
+    expect(stats).toMatchObject({ joined: 1, upstreamRequests: 2 });
   });
 
   it('separates URL, number, JSON, and mixed inputs but allows viewer aliases', async () => {
@@ -316,4 +393,53 @@ it('preserves ordered lookup errors when the fallback returns no matching record
       .slice(0, 2)
       .map((dokumentnummer) => ({ dokumentnummer, success: false, kind: 'client' })),
   });
+});
+
+it.each([
+  { status: 503, mismatch: false, kind: 'upstream' },
+  { status: 500, mismatch: true, kind: 'upstream' },
+  { status: 404, mismatch: true, kind: 'client' },
+  { status: 'network', mismatch: false, kind: 'upstream' },
+  { status: 'timeout', mismatch: false, kind: 'timeout' },
+])(
+  'preserves direct error kind after an unsuccessful search ($status, mismatch=$mismatch)',
+  async ({ status, mismatch, kind }) => {
+    const { client } = await session(async (url) => {
+      if (url.includes('/Dokumente/')) {
+        if (status === 'timeout') throw new DOMException('Timeout', 'AbortError');
+        if (typeof status !== 'number') throw new TypeError('Network failure');
+        return new Response('', { status });
+      }
+      const other = { Data: { Metadaten: { Technisch: { ID: ids[0] } } } };
+      return Response.json({
+        OgdSearchResult: {
+          OgdDocumentResults: {
+            OgdDocumentReference: mismatch ? [other] : [],
+          },
+        },
+      });
+    });
+    const result = await client.callTool(open);
+    expect(result._meta?.[RIS_ERROR_META_KEY]).toBe(kind);
+    expect(result.content).toMatchObject([
+      { text: expect.stringContaining(mismatch ? 'aber keines' : 'Keine Ergebnisse') },
+    ]);
+  },
+);
+
+it('joins concurrent no-cache searches without reusing a result with no ETag', async () => {
+  const { client, stats } = await session(async () => {
+    await delay(5);
+    return Response.json(
+      { OgdSearchResult: {} },
+      {
+        headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+      },
+    );
+  });
+  const query = { name: 'ris_bundesrecht', arguments: { suchworte: 'Miete' } };
+  const searches = await Promise.all([client.callTool(query), client.callTool(query)]);
+  expect(searches[0].isError).toBeFalsy();
+  await client.callTool(query);
+  expect(stats).toMatchObject({ joined: 1, searchHits: 0, upstreamRequests: 2 });
 });

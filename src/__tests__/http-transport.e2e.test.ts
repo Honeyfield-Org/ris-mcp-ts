@@ -14,7 +14,7 @@
  */
 
 import request from 'supertest';
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, vi } from 'vitest';
 
 import { app, sessions, VERSION } from '../http.js';
 
@@ -128,6 +128,61 @@ describe('HTTP transport against the real MCP SDK', () => {
 
       expect(notification.status).toBe(202);
       expect(notification.text).toBe('');
+    });
+
+    it('bounds actual RIS fetches per session across fallbacks and partial batches', async () => {
+      const first = await initializeSession();
+      const second = await initializeSession();
+      const ids = Array.from({ length: 10 }, (_, i) => 'NOR1201903' + String(i));
+      let requestId = 2;
+      async function batch(session: string, count: number): Promise<JsonRpcEnvelope['result']> {
+        const response = await request(app)
+          .post('/mcp')
+          .set({ ...MCP_HEADERS, 'mcp-session-id': session })
+          .send({
+            jsonrpc: '2.0',
+            id: requestId++,
+            method: 'tools/call',
+            params: { name: 'ris_dokumente', arguments: { dokumentnummern: ids.slice(0, count) } },
+          });
+        expect(response.status).toBe(200);
+        return parseSseMessages(response.text)[0].result;
+      }
+
+      const start = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+      const fetch = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(async (url) =>
+          String(url).includes('/Dokumente/')
+            ? new Response('', { status: 404 })
+            : Response.json({ OgdSearchResult: {} }),
+        );
+      try {
+        for (const count of [10, 10, 9]) await batch(first, count);
+        expect(fetch).toHaveBeenCalledTimes(58);
+        fetch.mockImplementation(
+          async () => new Response('<p>Text</p>', { headers: { 'Cache-Control': 'no-store' } }),
+        );
+        const partial = await batch(first, 3);
+        expect(partial?.structuredContent).toMatchObject({
+          documents: [
+            { success: true },
+            { success: true },
+            { success: false, error: expect.stringContaining('60 RIS-Abrufen') },
+          ],
+        });
+        clock.mockReturnValue(start + 59_999);
+        expect((await batch(first, 1))?.isError).toBe(true);
+        expect(fetch).toHaveBeenCalledTimes(60);
+        expect((await batch(second, 1))?.isError).toBeFalsy();
+        clock.mockReturnValue(start + 60_000);
+        expect((await batch(first, 1))?.isError).toBeFalsy();
+        expect(fetch).toHaveBeenCalledTimes(62);
+      } finally {
+        fetch.mockRestore();
+        clock.mockRestore();
+      }
     });
 
     it('lists all 14 ris_* tools', async () => {

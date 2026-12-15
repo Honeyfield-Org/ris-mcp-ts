@@ -49,7 +49,7 @@ export class DocumentService {
   async load(
     args: LoadDocumentArgs,
     signal: AbortSignal,
-    mode: 'open' | 'section' = 'open',
+    mode: 'open' | 'section' | 'batch' = 'open',
   ): Promise<LoadDocumentResult> {
     signal.throwIfAborted();
     const { dokumentnummer, url, responseFormat } = args;
@@ -75,9 +75,11 @@ export class DocumentService {
         (previous && previous.policy.freshUntil > Date.now()))
     ) {
       this.stats.documentHits++;
+      // A new viewer gets a full paging window. HTTP freshness stays absolute.
+      if (mode === 'open') this.store(cacheKey, cached, false);
       return { success: true, document: cached };
     }
-    return this.pending.run(key, signal, async (shared) => {
+    const loaded = await this.pending.run(key, signal, async (shared) => {
       await this.acquire(shared);
       let result: LoadDocumentResult;
       try {
@@ -88,23 +90,33 @@ export class DocumentService {
         this.release();
       }
       shared.throwIfAborted();
-      if (result.success && responseFormat === 'markdown') {
-        const { document, policy } = result;
-        if (document === previous?.document) this.stats.revalidated++;
-        try {
-          if (policy?.noStore) {
-            this.cache.delete?.(cacheKey);
-            this.cache.delete?.(document.sourceUrl);
-          } else {
-            if (policy) this.policies.set(document, { key, policy });
-            this.cache.set(cacheKey, document, document.sourceUrl);
-          }
-        } catch (error) {
-          // A broken host cache must not lose a successfully rendered document.
-          console.error('Dokument-Cache konnte nicht befuellt werden:', error);
-        }
-      }
+      if (result.success && result.document === previous?.document) this.stats.revalidated++;
       return result;
     });
+
+    // A viewer may have joined a batch in flight. Apply each reader's priority
+    // independently so the order in which they arrived cannot demote a viewer.
+    if (loaded.success && responseFormat === 'markdown') {
+      const { document, policy } = loaded;
+      if (policy) this.policies.set(document, { key, policy });
+      this.store(cacheKey, document, mode === 'batch', policy?.noStore);
+    }
+    return loaded;
+  }
+
+  private store(cacheKey: string, document: CachedDocument, batch: boolean, noStore = false): void {
+    try {
+      if (noStore) {
+        this.cache.delete?.(cacheKey);
+        this.cache.delete?.(document.sourceUrl);
+      } else if (batch) {
+        this.cache.setBatch?.(cacheKey, document, document.sourceUrl);
+      } else {
+        this.cache.set(cacheKey, document, document.sourceUrl);
+      }
+    } catch (error) {
+      // A broken host cache must not lose a successfully rendered document.
+      console.error('Dokument-Cache konnte nicht befuellt werden:', error);
+    }
   }
 }

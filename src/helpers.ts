@@ -4,7 +4,13 @@
  * Extracted from server.ts to reduce file size and improve maintainability.
  */
 
-import { RISAPIError, RISParsingError, RISTimeoutError } from './client.js';
+import {
+  RISAPIError,
+  RISParsingError,
+  RISTimeoutError,
+  requestErrorKind,
+  SessionRateLimitError,
+} from './client.js';
 import { formatSearchResults, truncateResponse } from './formatting.js';
 import { parseSearchResults } from './parser.js';
 import { fitStructuredSearchPage } from './structured-search.js';
@@ -18,6 +24,7 @@ import { type NormalizedSearchResults, limitToDokumenteProSeite } from './types.
  * Format an error response in German.
  */
 export function formatErrorResponse(error: unknown): string {
+  if (error instanceof SessionRateLimitError) return `**Fehler:** ${error.message}`;
   if (error instanceof RISTimeoutError) {
     return (
       '**Fehler:** Die Anfrage an das RIS hat zu lange gedauert.\n\n' +
@@ -125,12 +132,8 @@ export type RisErrorKind =
   'timeout' | 'upstream' | 'client' | 'parsing' | 'validation' | 'internal';
 
 export function risErrorKind(error: unknown): RisErrorKind {
-  if (error instanceof RISTimeoutError) return 'timeout';
   if (error instanceof RISParsingError) return 'parsing';
-  if (error instanceof RISAPIError) {
-    const status = error.statusCode;
-    return status !== undefined && status >= 400 && status < 500 ? 'client' : 'upstream';
-  }
+  if (error instanceof RISAPIError) return requestErrorKind(error);
   return 'internal';
 }
 

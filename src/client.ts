@@ -34,6 +34,23 @@ export class RISAPIError extends Error {
   }
 }
 
+/** Local HTTP session budget exhausted. No fallback or retry can help. */
+export class SessionRateLimitError extends RISAPIError {
+  constructor() {
+    super(
+      'Diese Sitzung hat das Limit von 60 RIS-Abrufen in 60 Sekunden erreicht. Bitte später erneut versuchen.',
+      429,
+    );
+    this.name = 'SessionRateLimitError';
+  }
+}
+
+export function requestErrorKind(error: RISAPIError): 'timeout' | 'client' | 'upstream' {
+  if (error instanceof RISTimeoutError) return 'timeout';
+  const status = error.statusCode;
+  return status !== undefined && status >= 400 && status < 500 ? 'client' : 'upstream';
+}
+
 /**
  * Raised when a request to the RIS API times out.
  */
@@ -711,7 +728,12 @@ export function constructDocumentUrl(dokumentnummer: string): string | null {
  */
 export type DirectDocumentResult =
   | ({ success: true; url: string } & DocumentResponse)
-  | { success: false; error: string; statusCode?: number };
+  | {
+      success: false;
+      error: string;
+      statusCode?: number;
+      kind: ReturnType<typeof requestErrorKind>;
+    };
 
 /**
  * Attempt to fetch a document directly by its Dokumentnummer using URL construction.
@@ -735,6 +757,7 @@ export async function getDocumentByNumber(
   if (!isValidDokumentnummer(dokumentnummer)) {
     return {
       success: false,
+      kind: 'client',
       error: `Ungueltige Dokumentnummer: "${dokumentnummer}". Nur Grossbuchstaben, Ziffern und Unterstriche erlaubt (5-50 Zeichen, muss mit Buchstabe beginnen).`,
     };
   }
@@ -744,6 +767,7 @@ export async function getDocumentByNumber(
   if (!url) {
     return {
       success: false,
+      kind: 'client',
       error: `Unbekanntes Dokumentnummer-Prefix: ${dokumentnummer.slice(0, 4)}`,
     };
   }
@@ -754,19 +778,21 @@ export async function getDocumentByNumber(
   } catch (e) {
     // Reporting a cancellation as a failed direct fetch would send the caller
     // into its fallback search — a second round-trip nobody is waiting for.
-    if (signal?.aborted) {
+    if (signal?.aborted || e instanceof SessionRateLimitError) {
       throw e;
     }
 
     if (e instanceof RISAPIError) {
       return {
         success: false,
+        kind: requestErrorKind(e),
         error: e.message,
         statusCode: e.statusCode,
       };
     }
     return {
       success: false,
+      kind: 'upstream',
       error: e instanceof Error ? e.message : String(e),
     };
   }
