@@ -98,6 +98,12 @@ export class DocumentService {
     // independently so the order in which they arrived cannot demote a viewer.
     if (loaded.success && responseFormat === 'markdown') {
       const { document, policy } = loaded;
+      if (mode === 'batch' && policy?.noStore) {
+        // Preserve the viewer's original text for paging only. Drop the old
+        // validator so the next open must fetch a new representation.
+        if (previous) this.policies.delete(previous.document);
+        return loaded;
+      }
       if (policy) this.policies.set(document, { key, policy });
       this.store(cacheKey, document, mode === 'batch', policy?.noStore);
     }

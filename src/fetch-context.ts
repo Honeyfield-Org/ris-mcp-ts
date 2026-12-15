@@ -43,6 +43,7 @@ export const fetchContext = new AsyncLocalStorage<FetchContext>();
 
 export function risFetch(url: string, init: RequestInit): Promise<Response> {
   const context = fetchContext.getStore();
+  const pending = (context?.fetchImpl ?? fetch)(url, init);
   if (context) context.stats.upstreamRequests++;
-  return (context?.fetchImpl ?? fetch)(url, init);
+  return pending;
 }

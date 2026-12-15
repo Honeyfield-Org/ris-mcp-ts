@@ -131,6 +131,31 @@ describe('document cache and validators', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps only the open viewer snapshot when a batch receives no-store', async () => {
+    const fetch = vi
+      .fn<FetchLike>()
+      .mockResolvedValueOnce(new Response('Original', { headers: { ETag: '"old"' } }))
+      .mockResolvedValueOnce(
+        new Response('Nur im Batch', { headers: { 'Cache-Control': 'no-store' } }),
+      )
+      .mockResolvedValueOnce(fresh('Neu geöffnet'));
+    const { client } = await session(fetch);
+    await client.callTool(open);
+    expect((await client.callTool(batch(id))).structuredContent).toMatchObject({
+      documents: [{ text: expect.stringContaining('Nur im Batch') }],
+    });
+    expect(
+      (await client.callTool({ ...chunk, arguments: { url } })).structuredContent,
+    ).toMatchObject({
+      text: expect.stringContaining('Original'),
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect((await client.callTool(open)).structuredContent).toMatchObject({
+      text: expect.stringContaining('Neu geöffnet'),
+    });
+    expect(new Headers(fetch.mock.calls[2][1].headers).has('if-none-match')).toBe(false);
+  });
+
   it('promotes a batch load when a viewer joins in flight', async () => {
     const cache = createDocumentCache({ maxEntries: 1 });
     const { client, stats } = await session(async () => {

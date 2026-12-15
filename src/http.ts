@@ -86,7 +86,8 @@ app.use('/mcp', validateOrigin);
 // after the cache and SingleFlight. Each HTTP registration owns its own window.
 function createSessionFetch(): FetchLike {
   const starts: number[] = [];
-  return async (url, init) => {
+  // Reject synchronously before risFetch counts a dispatched request.
+  return (url, init) => {
     init.signal?.throwIfAborted();
     const now = Date.now();
     while (starts.length && starts[0] <= now - 60_000) starts.shift();

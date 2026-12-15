@@ -630,7 +630,8 @@ registerRisTools(server, {
 - Every successful result carries the CC BY 4.0 attribution (text block and `structuredContent.attribution`);
   every tool description says that only the authentic RIS promulgations are legally binding.
 - Failed calls carry their kind in `result._meta[RIS_ERROR_META_KEY]`: `timeout`, `upstream` (RIS 5xx or network),
-  `client` (RIS 4xx), `parsing`, `validation` or `internal` — so a host can, e.g., not bill RIS outages.
+  `client` (RIS 4xx or the HTTP session limit), `parsing`, `validation` or `internal`. Hosts can
+  use these categories to exclude RIS outages from billing.
 - `UNCOUNTED_TOOLS` lists app-only helpers (`ris_dokument_abschnitt`) a host should not bill again.
 
 ### Caching and parallel calls
@@ -651,7 +652,8 @@ including cache hits. A batch counts as one tool call and can request up to ten 
   subject to a shared limit of ten documents and one million text characters. Reopening renews the
   paging window without extending HTTP freshness. Batch entries use spare capacity and are evicted
   first. Custom caches can opt into batch writes via `setBatch(key, value, alias)` and implement
-  `delete(key)` to invalidate old snapshots on `no-store`. JSON renderings stay out of this cache.
+  `delete(key)` to invalidate old snapshots when a viewer opens a `no-store` response. A batch
+  receiving `no-store` leaves the original text available for paging. JSON renderings stay out of this cache.
 - Explicit `max-age` allows reuse within the local limits. A stale response with an ETag can be
   checked via `If-None-Match`. Without a usable validator a stale result requires a new download.
   Search pages are limited to five entries of at most 50,000 characters each, with at most 60 seconds

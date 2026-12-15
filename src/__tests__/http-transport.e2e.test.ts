@@ -16,6 +16,7 @@
 import request from 'supertest';
 import { describe, it, expect, afterAll, vi } from 'vitest';
 
+import { fetchContext, type RisStats } from '../fetch-context.js';
 import { app, sessions, VERSION } from '../http.js';
 
 // ---------------------------------------------------------------------------
@@ -161,9 +162,11 @@ describe('HTTP transport against the real MCP SDK', () => {
       try {
         for (const count of [10, 10, 9]) await batch(first, count);
         expect(fetch).toHaveBeenCalledTimes(58);
-        fetch.mockImplementation(
-          async () => new Response('<p>Text</p>', { headers: { 'Cache-Control': 'no-store' } }),
-        );
+        let stats: RisStats | undefined;
+        fetch.mockImplementation(async () => {
+          stats ??= fetchContext.getStore()?.stats;
+          return new Response('<p>Text</p>', { headers: { 'Cache-Control': 'no-store' } });
+        });
         const partial = await batch(first, 3);
         expect(partial?.structuredContent).toMatchObject({
           documents: [
@@ -175,6 +178,7 @@ describe('HTTP transport against the real MCP SDK', () => {
         clock.mockReturnValue(start + 59_999);
         expect((await batch(first, 1))?.isError).toBe(true);
         expect(fetch).toHaveBeenCalledTimes(60);
+        expect(stats?.upstreamRequests).toBe(60);
         expect((await batch(second, 1))?.isError).toBeFalsy();
         clock.mockReturnValue(start + 60_000);
         expect((await batch(first, 1))?.isError).toBeFalsy();
