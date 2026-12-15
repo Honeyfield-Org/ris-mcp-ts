@@ -1,30 +1,49 @@
-/**
- * Per-call fetch override for RIS requests.
- *
- * The RIS client functions call {@link risFetch} instead of the global `fetch`.
- * A host that embeds the tools (see `library.ts`) runs each tool call inside
- * {@link runWithFetch}, so its fetch — with a shared cache or a global rate
- * limit in front of the RIS — applies to exactly that call. AsyncLocalStorage
- * keeps concurrent calls of different servers apart without threading the
- * function through every client signature.
- */
-
+/** A registration owns its fetch hook, metrics and pending searches. */
 import { AsyncLocalStorage } from 'node:async_hooks';
+
+import { SearchCache } from './http-cache.js';
+import { SingleFlight } from './singleflight.js';
+import type { NormalizedSearchResults } from './types.js';
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
-const storage = new AsyncLocalStorage<FetchLike>();
-
-/** Runs `fn` with `fetchImpl` as the RIS fetch for everything it awaits. */
-export function runWithFetch<T>(
-  fetchImpl: FetchLike | undefined,
-  fn: () => Promise<T>,
-): Promise<T> {
-  return fetchImpl === undefined ? fn() : storage.run(fetchImpl, fn);
+export interface RisStats {
+  upstreamRequests: number;
+  searchHits: number;
+  documentHits: number;
+  documentMisses: number;
+  revalidated: number;
+  joined: number;
 }
 
-/** The fetch for the current call: the host's override, otherwise the global one. */
+export function createRisStats(): RisStats {
+  return {
+    upstreamRequests: 0,
+    searchHits: 0,
+    documentHits: 0,
+    documentMisses: 0,
+    revalidated: 0,
+    joined: 0,
+  };
+}
+
+interface FetchContext {
+  fetchImpl?: FetchLike;
+  stats: RisStats;
+  pages: SearchCache;
+  searches: SingleFlight<NormalizedSearchResults>;
+}
+
+export function createFetchContext(fetchImpl?: FetchLike, stats = createRisStats()): FetchContext {
+  const searches = new SingleFlight<NormalizedSearchResults>(() => stats.joined++);
+  return { fetchImpl, stats, searches, pages: new SearchCache() };
+}
+
+export const fetchContext = new AsyncLocalStorage<FetchContext>();
+
 export function risFetch(url: string, init: RequestInit): Promise<Response> {
-  const override = storage.getStore();
-  return override === undefined ? fetch(url, init) : override(url, init);
+  const context = fetchContext.getStore();
+  const pending = (context?.fetchImpl ?? fetch)(url, init);
+  if (context) context.stats.upstreamRequests++;
+  return pending;
 }

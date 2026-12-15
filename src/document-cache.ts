@@ -29,6 +29,10 @@ export interface DocumentCache {
   get(key: string): CachedDocument | undefined;
   /** `alias` is the resolved content URL; ignored when equal to `key`. */
   set(key: string, value: CachedDocument, alias?: string): void;
+  /** Optional low-priority storage. Batch reads alone must never evict a viewer. */
+  setBatch?(key: string, value: CachedDocument, alias?: string): void;
+  /** Invalidate an old rendering when the upstream switches to no-store. */
+  delete?(key: string): void;
   /** Live entries — for tests and diagnostics. */
   readonly size: number;
   /** Characters currently held — the bound that actually matters. */
@@ -46,6 +50,7 @@ export interface DocumentCacheOptions {
 interface CacheEntry {
   value: CachedDocument;
   storedAt: number;
+  batch: boolean;
 }
 
 const DEFAULT_MAX_ENTRIES = 10;
@@ -87,6 +92,73 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
     }
   }
 
+  function store(
+    key: string,
+    value: CachedDocument,
+    alias: string | undefined,
+    batch: boolean,
+  ): void {
+    const hasAlias = alias !== undefined && alias !== key;
+
+    const storedAt = now();
+    // An expired viewer no longer reserves space. A live one owns both names,
+    // even if a batch has just fetched a newer version of the same document.
+    for (const [primary, entry] of entries) {
+      if (storedAt - entry.storedAt > ttlMs) drop(primary);
+    }
+    if (batch) {
+      let viewerChars = 0;
+      for (const [primary, entry] of entries) {
+        if (entry.batch) continue;
+        if (
+          primary === (aliases.get(key) ?? key) ||
+          (hasAlias && primary === (aliases.get(alias) ?? alias))
+        )
+          return;
+        viewerChars += entry.value.text.length;
+      }
+      if (viewerChars + value.text.length > maxChars) return;
+    }
+
+    // Every previous copy of this document goes first, under either name —
+    // before the oversize check below, which stores nothing in its place.
+    // Dropping afterwards would leave a document that has grown past the
+    // budget being served from its old, shorter text while ris_dokument
+    // renders the new one, and the viewer would page against stale offsets.
+    // The alias may also have been a primary key of its own (the document was
+    // opened by URL and now arrives by Dokumentnummer), which is the same
+    // document under a second copy.
+    drop(key);
+    aliases.delete(key);
+    if (hasAlias) {
+      drop(alias);
+      aliases.delete(alias);
+    }
+
+    // Caching a document larger than the whole budget would evict everything
+    // else and still overshoot, so it is not cached at all. The chunk path
+    // stays correct, it just re-fetches per call.
+    if (value.text.length > maxChars) {
+      return;
+    }
+
+    entries.set(key, { value, storedAt, batch });
+    chars += value.text.length;
+
+    if (hasAlias) {
+      aliases.set(alias, key);
+    }
+
+    while (entries.size > maxEntries || chars > maxChars) {
+      const oldest =
+        Array.from(entries).find(([, entry]) => entry.batch)?.[0] ?? entries.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      drop(oldest);
+    }
+  }
+
   return {
     get(key: string): CachedDocument | undefined {
       const primary = entries.has(key) ? key : aliases.get(key);
@@ -115,45 +187,16 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
       return entry.value;
     },
 
-    set(key: string, value: CachedDocument, alias?: string): void {
-      const hasAlias = alias !== undefined && alias !== key;
+    set(key, value, alias): void {
+      store(key, value, alias, false);
+    },
 
-      // Every previous copy of this document goes first, under either name —
-      // before the oversize check below, which stores nothing in its place.
-      // Dropping afterwards would leave a document that has grown past the
-      // budget being served from its old, shorter text while ris_dokument
-      // renders the new one, and the viewer would page against stale offsets.
-      // The alias may also have been a primary key of its own (the document was
-      // opened by URL and now arrives by Dokumentnummer), which is the same
-      // document under a second copy.
-      drop(key);
-      aliases.delete(key);
-      if (hasAlias) {
-        drop(alias);
-        aliases.delete(alias);
-      }
+    setBatch(key, value, alias): void {
+      store(key, value, alias, true);
+    },
 
-      // Caching a document larger than the whole budget would evict everything
-      // else and still overshoot, so it is not cached at all. The chunk path
-      // stays correct, it just re-fetches per call.
-      if (value.text.length > maxChars) {
-        return;
-      }
-
-      entries.set(key, { value, storedAt: now() });
-      chars += value.text.length;
-
-      if (hasAlias) {
-        aliases.set(alias, key);
-      }
-
-      while (entries.size > maxEntries || chars > maxChars) {
-        const oldest = entries.keys().next().value;
-        if (oldest === undefined) {
-          break;
-        }
-        drop(oldest);
-      }
+    delete(key: string): void {
+      drop(aliases.get(key) ?? key);
     },
 
     get size(): number {

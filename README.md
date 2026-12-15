@@ -31,7 +31,7 @@ The server translates these natural language requests into structured API calls 
 
 ## Features
 
-- **13 specialized tools** covering all major RIS collections
+- **14 specialized tools** covering all major RIS collections
 - **Federal law** (ABGB, StGB, UGB, ...) and **state law** for all 9 provinces
 - **Court decisions** from 16 court types (Supreme Court, Constitutional Court, Administrative Court, ...)
 - **Law gazettes** — Federal (BGBl) and state (LGBl)
@@ -154,6 +154,7 @@ npx -y ris-mcp-ts
 | `ris_landesgesetzblatt` | Search State Law Gazettes (LGBl) |
 | `ris_regierungsvorlagen` | Search government bills |
 | `ris_dokument` | Retrieve full document text by ID or URL |
+| `ris_dokumente` | Compare excerpts of up to ten documents by number |
 | `ris_dokument_abschnitt` | Return one section of an open document by character offset (feeds the document viewer widget) |
 | `ris_bezirke` | Search district authority announcements |
 | `ris_gemeinden` | Search municipal law and regulations |
@@ -410,6 +411,24 @@ At least one of `dokumentnummer` or `url` is required. Long documents are trunca
 </details>
 
 <details>
+<summary><strong>ris_dokumente</strong> — Compare Documents</summary>
+
+Pass one to ten document numbers from a search result.
+
+```json
+{ "dokumentnummern": ["NOR12017691", "NOR12017692", "NOR40198929"] }
+```
+
+The Markdown and structured responses each share a 25,000-character budget across the input positions.
+`structuredContent.documents` preserves order and duplicates. Each entry contains its `dokumentnummer`
+and `success`. Successful entries include `text`, `total_length`, `truncated` and, when it fits,
+`source_url`. Use `ris_dokument` to open a truncated document in the viewer.
+Failures include `error` and `kind`. A partial result is successful. If every lookup fails, the tool
+sets `isError` and retains each failure in the list.
+
+</details>
+
+<details>
 <summary><strong>ris_dokument_abschnitt</strong> — Document Section</summary>
 
 Return one section of a document already open in the RIS document viewer. Intended for the viewer widget, not for direct use — for the full text of a document use `ris_dokument`.
@@ -596,10 +615,12 @@ bundled transports:
 
 ```ts
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { registerRisTools, RIS_ERROR_META_KEY, UNCOUNTED_TOOLS } from 'ris-mcp-ts/library';
+import { createRisStats, registerRisTools, RIS_ERROR_META_KEY, UNCOUNTED_TOOLS } from 'ris-mcp-ts/library';
 
 const server = new McpServer({ name: 'my-host', version: '1.0.0' });
+const stats = createRisStats();
 registerRisTools(server, {
+  stats, // optional counters, readable after calls
   fetch: (url, init) => fetch(url, init), // every RIS request of a tool call goes through here (cache, rate limit)
   wrapHandler: (toolName, handler) => async (args, extra) => handler(args, extra), // auth, quota, logging
   // documentCache: share one cache across per-request servers in stateless hosting
@@ -609,8 +630,40 @@ registerRisTools(server, {
 - Every successful result carries the CC BY 4.0 attribution (text block and `structuredContent.attribution`);
   every tool description says that only the authentic RIS promulgations are legally binding.
 - Failed calls carry their kind in `result._meta[RIS_ERROR_META_KEY]`: `timeout`, `upstream` (RIS 5xx or network),
-  `client` (RIS 4xx), `parsing`, `validation` or `internal` — so a host can, e.g., not bill RIS outages.
+  `client` (RIS 4xx or the HTTP session limit), `parsing`, `validation` or `internal`. Hosts can
+  use these categories to exclude RIS outages from billing.
 - `UNCOUNTED_TOOLS` lists app-only helpers (`ris_dokument_abschnitt`) a host should not bill again.
+
+### Caching and parallel calls
+
+Each server registration has its own pending requests and HTTP cache state. On HTTP this is one
+session, on stdio one process. Keep registrations and injected document caches separate for users
+whose upstream credentials or data differ. A supplied `wrapHandler` still runs for every tool call,
+including cache hits. A batch counts as one tool call and can request up to ten distinct documents.
+
+- Four document loads can run at once across batches, single calls and viewer misses. Identical
+  pending lookups share a request. Cancelling one caller leaves the others running.
+- The HTTP server limits incoming MCP requests to 60 per minute and separately allows 60 RIS fetch
+  calls per session in any 60 seconds. A batch of ten can require 30 fetches before retries and
+  redirects. Cache hits cost no fetches. If the budget runs out, the batch retains successful items
+  and reports errors for any remaining downloads. Library hosts can enforce their own limits through
+  the `fetch` hook. The HTTP limits do not apply to stdio.
+- The viewer keeps the original Markdown and offsets for ten minutes from the last successful open,
+  subject to a shared limit of ten documents and one million text characters. Reopening renews the
+  paging window without extending HTTP freshness. Batch entries use spare capacity and are evicted
+  first. Custom caches can opt into batch writes via `setBatch(key, value, alias)` and implement
+  `delete(key)` to invalidate old snapshots when a viewer opens a `no-store` response. A batch
+  receiving `no-store` leaves the original text available for paging. JSON renderings stay out of this cache.
+- Explicit `max-age` allows reuse within the local limits. A stale response with an ETag can be
+  checked via `If-None-Match`. Without a usable validator a stale result requires a new download.
+  Search pages are limited to five entries of at most 50,000 characters each, with at most 60 seconds
+  of freshness. Responses marked `no-store` are never saved.
+- The Bundesrecht search tested on 2026-12-15 returned `Cache-Control: no-cache` and
+  `Pragma: no-cache` without an ETag. With these headers, each subsequent search needs a new
+  download. Simultaneous identical searches still share one request.
+- The optional stats object counts `upstreamRequests` (including retries and redirects), `joined`
+  (callers sharing pending work), `searchHits`, `documentHits`, `documentMisses` (loads started)
+  and `revalidated` (HTTP 304 responses).
 
 ## Development
 
@@ -637,6 +690,7 @@ pnpm run build
 | `pnpm test` | Run the server tests |
 | `pnpm run test:ui` | Run the widget tests (jsdom) |
 | `pnpm run gen:ui` | Build the widget bundle into `src/generated/` (runs automatically before dev/test/typecheck) |
+| `pnpm run bench` | Offline MCP timing and fetch counts with fixed HTML and simulated latency |
 | `pnpm run check` | Typecheck + lint + format check + both test suites |
 | `pnpm run inspect` | Launch MCP Inspector for manual testing |
 

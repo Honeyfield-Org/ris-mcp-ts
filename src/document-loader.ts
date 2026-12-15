@@ -16,7 +16,8 @@
 import {
   ALLOWED_DOCUMENT_HOSTNAMES,
   getDocumentByNumber,
-  getDocumentContent,
+  fetchDocument,
+  type DocumentResponse,
   getDocumentRoute,
   isAllowedUrl,
   searchBezirke,
@@ -25,22 +26,21 @@ import {
   searchLandesrecht,
   searchSonstige,
 } from './client.js';
-import { formatDocument, scopeRisContent, type DocumentMetadata } from './formatting.js';
+import type { CachedDocument } from './document-cache.js';
+import { readDocumentHtml } from './document-html.js';
+import { formatDocumentText, locateHeadings, type DocumentMetadata } from './formatting.js';
+import type { CachePolicy } from './http-cache.js';
 import { findDocumentByDokumentnummer } from './parser.js';
 import type { NormalizedSearchResults } from './types.js';
 
-export interface LoadedDocument {
-  /** Markdown (or JSON) rendering, before truncation. */
-  text: string;
-  /** RIS source HTML — needed for the outline; callers may drop it. */
-  html: string;
-  /** URL the HTML came from; feeds `source_url` and the document cache key. */
-  contentUrl: string;
-  metadata: DocumentMetadata;
-}
-
 export type LoadDocumentResult =
-  { success: true; document: LoadedDocument } | { success: false; error: string };
+  | { success: true; document: CachedDocument; policy?: CachePolicy }
+  | { success: false; error: string; kind: 'validation' | 'client' | 'upstream' | 'timeout' };
+
+export interface PreviousDocument {
+  document: CachedDocument;
+  policy: CachePolicy;
+}
 
 export interface LoadDocumentArgs {
   dokumentnummer?: string;
@@ -58,12 +58,14 @@ export interface LoadDocumentArgs {
 export async function loadDocument(
   args: LoadDocumentArgs,
   signal: AbortSignal,
+  previous?: PreviousDocument,
 ): Promise<LoadDocumentResult> {
   const { dokumentnummer, url: inputUrl, responseFormat } = args;
 
   if (!dokumentnummer && !inputUrl) {
     return {
       success: false,
+      kind: 'validation',
       error:
         '**Fehler:** Bitte gib entweder eine `dokumentnummer` oder eine `url` an.\n\n' +
         'Die Dokumentnummer findest du in den Suchergebnissen von `ris_bundesrecht`, ' +
@@ -77,6 +79,7 @@ export async function loadDocument(
   if (inputUrl && !isAllowedUrl(inputUrl)) {
     return {
       success: false,
+      kind: 'validation',
       error:
         '**Fehler:** Die angegebene URL ist nicht erlaubt.\n\n' +
         `Nur HTTPS-URLs zu offiziellen RIS-Domains sind zulaessig (${allowedDomainsList}).`,
@@ -84,7 +87,7 @@ export async function loadDocument(
   }
 
   let contentUrl = inputUrl;
-  let htmlContent: string | undefined;
+  let response: DocumentResponse | undefined;
   let metadata: DocumentMetadata;
   /**
    * Whether `metadata.titel` is the URL the caller passed in, for want of any
@@ -95,11 +98,16 @@ export async function loadDocument(
 
   if (dokumentnummer && !inputUrl) {
     // Strategy: Try direct URL construction first, fallback to search API
-    const directResult = await getDocumentByNumber(dokumentnummer, undefined, signal);
+    const directResult = await getDocumentByNumber(
+      dokumentnummer,
+      undefined,
+      signal,
+      previous?.policy,
+    );
 
     if (directResult.success) {
       // Direct fetch succeeded - use minimal metadata
-      htmlContent = directResult.html;
+      response = directResult;
       contentUrl = directResult.url;
       metadata = {
         dokumentnummer,
@@ -150,6 +158,7 @@ export async function loadDocument(
         if (findResult.error === 'no_documents') {
           return {
             success: false,
+            kind: directResult.kind,
             error:
               `**Fehler:** Kein Dokument mit der Nummer \`${dokumentnummer}\` gefunden.\n\n` +
               `Direkter Abruf: ${directError}\n` +
@@ -160,6 +169,7 @@ export async function loadDocument(
         } else {
           return {
             success: false,
+            kind: directResult.kind,
             error:
               `**Fehler:** Dokument \`${dokumentnummer}\` nicht gefunden.\n\n` +
               `Direkter Abruf: ${directError}\n` +
@@ -175,6 +185,7 @@ export async function loadDocument(
       if (!contentUrl) {
         return {
           success: false,
+          kind: 'client',
           error:
             `**Fehler:** Keine Inhalts-URL fuer Dokument \`${dokumentnummer}\` verfuegbar.\n\n` +
             'Das Dokument hat moeglicherweise keinen abrufbaren Volltext.',
@@ -187,6 +198,7 @@ export async function loadDocument(
       if (!isAllowedUrl(contentUrl)) {
         return {
           success: false,
+          kind: 'upstream',
           error:
             '**Fehler:** Die Inhalts-URL des Dokuments ist nicht erlaubt.\n\n' +
             `Nur HTTPS-URLs zu offiziellen RIS-Domains sind zulaessig (${allowedDomainsList}).`,
@@ -226,38 +238,31 @@ export async function loadDocument(
   }
 
   if (!contentUrl) {
-    return { success: false, error: '**Fehler:** Keine gueltige URL zum Abrufen des Dokuments.' };
+    return {
+      success: false,
+      kind: 'validation',
+      error: '**Fehler:** Keine gueltige URL zum Abrufen des Dokuments.',
+    };
   }
 
-  // Fetch document content if not already fetched via direct URL
-  if (!htmlContent) {
-    htmlContent = await getDocumentContent(contentUrl, undefined, signal);
+  // Metadata from a fallback search belongs to that search response. A validator
+  // on the HTML alone cannot establish its freshness or the direct URL's status.
+  const fallback = !response && !inputUrl;
+  response ??= await fetchDocument(
+    contentUrl,
+    undefined,
+    signal,
+    fallback ? undefined : previous?.policy,
+  );
+  const policy = fallback ? { freshUntil: 0, noStore: response.policy.noStore } : response.policy;
+  if (response.html === null) {
+    if (!previous) throw new Error('Unexpected 304 without a cached rendering');
+    return { success: true, document: previous.document, policy };
   }
 
-  // A `url` the caller pasted out of a browser is regularly a rendered RIS page
-  // rather than the bare document, and carries the site around the law (issue
-  // #94). Scoped once, here, so the text, the html the callers extract the
-  // outline from, and the cache they fill all describe the same document — a
-  // second pass anywhere else would scope an already scoped fragment. A bare
-  // document has no `.documentContent` and comes back as the identical string.
-  const scoped = scopeRisContent(htmlContent);
-
-  // The url branch had nothing to name the document by but that URL. A scoped
-  // page carries the name RIS gives it, which is what the reader saw in the
-  // browser — and only that placeholder is replaced: the search branch's titel
-  // comes from the API, and the direct branch's is the Dokumentnummer, an
-  // identifier the caller can use again.
-  if (titelIsInputUrl && scoped.pageTitle !== null) {
-    metadata.titel = scoped.pageTitle;
-  }
-
-  return {
-    success: true,
-    document: {
-      text: formatDocument(scoped.html, metadata, responseFormat),
-      html: scoped.html,
-      contentUrl,
-      metadata,
-    },
-  };
+  const parsed = readDocumentHtml(response.html);
+  if (titelIsInputUrl && parsed.pageTitle !== null) metadata.titel = parsed.pageTitle;
+  const text = formatDocumentText(parsed.text, metadata, responseFormat);
+  const outline = responseFormat === 'markdown' ? locateHeadings(parsed.headings, text) : [];
+  return { success: true, document: { text, outline, sourceUrl: contentUrl }, policy };
 }

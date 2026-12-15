@@ -8,7 +8,8 @@
  * API Documentation: https://data.bka.gv.at/ris/api/v2.6/
  */
 
-import { risFetch } from './fetch-context.js';
+import { fetchContext, risFetch } from './fetch-context.js';
+import { cachePolicy, type CachePolicy } from './http-cache.js';
 import type {
   NormalizedSearchResults,
   RawApiResponse,
@@ -31,6 +32,23 @@ export class RISAPIError extends Error {
     this.name = 'RISAPIError';
     this.statusCode = statusCode;
   }
+}
+
+/** Local HTTP session budget exhausted. No fallback or retry can help. */
+export class SessionRateLimitError extends RISAPIError {
+  constructor() {
+    super(
+      'Diese Sitzung hat das Limit von 60 RIS-Abrufen in 60 Sekunden erreicht. Bitte später erneut versuchen.',
+      429,
+    );
+    this.name = 'SessionRateLimitError';
+  }
+}
+
+export function requestErrorKind(error: RISAPIError): 'timeout' | 'client' | 'upstream' {
+  if (error instanceof RISTimeoutError) return 'timeout';
+  const status = error.statusCode;
+  return status !== undefined && status >= 400 && status < 500 ? 'client' : 'upstream';
 }
 
 /**
@@ -259,6 +277,14 @@ async function requestOnce(
   timeout: number,
   signal?: AbortSignal,
 ): Promise<NormalizedSearchResults> {
+  signal?.throwIfAborted();
+  const context = fetchContext.getStore();
+  const previous = context?.pages.get(url);
+  if (context && previous && previous.policy.freshUntil > Date.now()) {
+    context.stats.searchHits++;
+    return extractSearchResults(parseJsonResponse(previous.body));
+  }
+  const validator = previous?.policy.etag;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeout);
 
@@ -267,11 +293,18 @@ async function requestOnce(
       method: 'GET',
       headers: {
         Accept: 'application/json',
+        ...(validator ? { 'If-None-Match': validator } : {}),
       },
       signal: withTimeoutSignal(controller.signal, signal),
     });
 
-    clearTimeout(timeoutId);
+    if (response.status === 304 && previous && validator && context && !response.redirected) {
+      const tag = response.headers.get('etag');
+      if (tag && tag !== validator) throw new RISAPIError('Unexpected ETag on 304', 304);
+      context.pages.update(url, previous.body, response, previous.policy);
+      context.stats.revalidated++;
+      return extractSearchResults(parseJsonResponse(previous.body));
+    }
 
     if (!response.ok) {
       const text = await response.text();
@@ -283,10 +316,11 @@ async function requestOnce(
 
     const jsonText = await response.text();
     const parsed = parseJsonResponse(jsonText);
-    return extractSearchResults(parsed);
+    const result = extractSearchResults(parsed);
+    signal?.throwIfAborted();
+    context?.pages.update(url, jsonText, response);
+    return result;
   } catch (e) {
-    clearTimeout(timeoutId);
-
     // The combined signal makes a timeout and a caller cancellation look alike
     // to fetch, so the signals decide: a cancelled request is not an upstream
     // failure and must not be dressed up as one.
@@ -306,6 +340,8 @@ async function requestOnce(
     }
 
     throw new RISAPIError(`Request failed for ${endpoint}: ${String(e)}`);
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -322,7 +358,20 @@ async function request(
   const url = new URL(endpoint, BASE_URL);
   url.search = buildParams(params).toString();
   const urlString = url.toString();
+  const pending = fetchContext.getStore()?.searches;
+  return pending
+    ? pending.run(JSON.stringify([urlString, timeout]), signal, (shared) =>
+        searchWithRetry(urlString, endpoint, timeout, shared),
+      )
+    : searchWithRetry(urlString, endpoint, timeout, signal);
+}
 
+async function searchWithRetry(
+  urlString: string,
+  endpoint: string,
+  timeout: number,
+  signal?: AbortSignal,
+): Promise<NormalizedSearchResults> {
   try {
     return await requestOnce(urlString, endpoint, timeout, signal);
   } catch (e) {
@@ -425,6 +474,23 @@ export async function getDocumentContent(
   timeout = DEFAULT_TIMEOUT,
   signal?: AbortSignal,
 ): Promise<string> {
+  const result = await fetchDocument(url, timeout, signal);
+  if (result.html === null) throw new RISAPIError('Unexpected 304 without a cached document', 304);
+  return result.html;
+}
+
+export interface DocumentResponse {
+  /** A validated 304 reuses the already rendered document. */
+  html: string | null;
+  policy: CachePolicy;
+}
+
+export async function fetchDocument(
+  url: string,
+  timeout = DEFAULT_TIMEOUT,
+  signal?: AbortSignal,
+  previous?: CachePolicy,
+): Promise<DocumentResponse> {
   if (!isAllowedUrl(url)) {
     throw new RISAPIError('Document URL is not allowed');
   }
@@ -437,7 +503,10 @@ export async function getDocumentContent(
     let currentUrl = url;
 
     for (let redirects = 0; ; redirects++) {
+      // A redirect target must never receive the original resource's validator.
+      const validator = redirects === 0 ? previous?.etag : undefined;
       const response = await risFetch(currentUrl, {
+        ...(validator ? { headers: { 'If-None-Match': validator } } : {}),
         method: 'GET',
         redirect: 'manual',
         signal: combinedSignal,
@@ -465,7 +534,11 @@ export async function getDocumentContent(
         continue;
       }
 
-      clearTimeout(timeoutId);
+      if (response.status === 304 && validator) {
+        const tag = response.headers.get('etag');
+        if (tag && tag !== validator) throw new RISAPIError('Unexpected ETag on 304', 304);
+        return { html: null, policy: cachePolicy(response.headers, previous) };
+      }
 
       if (!response.ok) {
         const text = await response.text();
@@ -475,11 +548,13 @@ export async function getDocumentContent(
         );
       }
 
-      return await response.text();
+      const policy = cachePolicy(response.headers);
+      // The final representation cannot establish freshness of the redirect chain.
+      if (redirects || response.status !== 200)
+        return { html: await response.text(), policy: { noStore: policy.noStore, freshUntil: 0 } };
+      return { html: await response.text(), policy };
     }
   } catch (e) {
-    clearTimeout(timeoutId);
-
     // See requestOnce: only the signals distinguish a cancellation from a timeout.
     if (signal?.aborted) {
       throw e;
@@ -497,6 +572,8 @@ export async function getDocumentContent(
     }
 
     throw new RISAPIError(`Request failed fetching document: ${String(e)}`);
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -650,8 +727,13 @@ export function constructDocumentUrl(dokumentnummer: string): string | null {
  * Result type for direct document fetch.
  */
 export type DirectDocumentResult =
-  | { success: true; html: string; url: string }
-  | { success: false; error: string; statusCode?: number };
+  | ({ success: true; url: string } & DocumentResponse)
+  | {
+      success: false;
+      error: string;
+      statusCode?: number;
+      kind: ReturnType<typeof requestErrorKind>;
+    };
 
 /**
  * Attempt to fetch a document directly by its Dokumentnummer using URL construction.
@@ -669,11 +751,13 @@ export async function getDocumentByNumber(
   dokumentnummer: string,
   timeout = DEFAULT_TIMEOUT,
   signal?: AbortSignal,
+  previous?: CachePolicy,
 ): Promise<DirectDocumentResult> {
   // Validate dokumentnummer before any URL operations
   if (!isValidDokumentnummer(dokumentnummer)) {
     return {
       success: false,
+      kind: 'client',
       error: `Ungueltige Dokumentnummer: "${dokumentnummer}". Nur Grossbuchstaben, Ziffern und Unterstriche erlaubt (5-50 Zeichen, muss mit Buchstabe beginnen).`,
     };
   }
@@ -683,29 +767,32 @@ export async function getDocumentByNumber(
   if (!url) {
     return {
       success: false,
+      kind: 'client',
       error: `Unbekanntes Dokumentnummer-Prefix: ${dokumentnummer.slice(0, 4)}`,
     };
   }
 
   try {
-    const html = await getDocumentContent(url, timeout, signal);
-    return { success: true, html, url };
+    const result = await fetchDocument(url, timeout, signal, previous);
+    return { success: true, ...result, url };
   } catch (e) {
     // Reporting a cancellation as a failed direct fetch would send the caller
     // into its fallback search — a second round-trip nobody is waiting for.
-    if (signal?.aborted) {
+    if (signal?.aborted || e instanceof SessionRateLimitError) {
       throw e;
     }
 
     if (e instanceof RISAPIError) {
       return {
         success: false,
+        kind: requestErrorKind(e),
         error: e.message,
         statusCode: e.statusCode,
       };
     }
     return {
       success: false,
+      kind: 'upstream',
       error: e instanceof Error ? e.message : String(e),
     };
   }
