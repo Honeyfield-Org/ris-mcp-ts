@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchLandesrecht } from '../client.js';
@@ -38,7 +38,7 @@ Covers all 9 federal states (Bundeslaender).
 Example queries:
   - lgblnummer="50", jahrgang="2023", bundesland="Wien"
   - suchworte="Bauordnung", bundesland="Salzburg"`,
-      inputSchema: {
+      inputSchema: z.object({
         lgblnummer: z.string().max(100).optional().describe('Gazette number (e.g., "50")'),
         jahrgang: z.string().max(10).optional().describe('Year (e.g., "2023")'),
         bundesland: LandesrechtBundeslandSchema.optional().describe(
@@ -56,12 +56,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         lgblnummer,
         jahrgang,
@@ -103,7 +103,7 @@ Example queries:
         searchLandesrecht,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_landesgesetzblatt', args),
       );
     },

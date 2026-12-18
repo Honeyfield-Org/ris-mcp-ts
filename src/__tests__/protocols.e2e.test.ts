@@ -1,0 +1,270 @@
+/**
+ * InMemoryTransport speaks only the initialize protocol. Exercise the actual
+ * entry points and pin the new revision so fallback can't turn a failure green.
+ */
+import { once } from 'node:events';
+import type { Server } from 'node:http';
+import { fileURLToPath } from 'node:url';
+
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import request from 'supertest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { app, sessions, sweepIdleSessions, VERSION } from '../http.js';
+import { RIS_ERROR_META_KEY, RIS_TOOL_NAMES } from '../library.js';
+import { SEARCH_WIDGET_RESOURCE_URI, VIEWER_WIDGET_RESOURCE_URI } from '../widgets.js';
+
+const MODERN = '2026-07-28';
+const LEGACY = '2025-11-25';
+const networkFetch = globalThis.fetch;
+let http: Server;
+let url: URL;
+
+beforeAll(async () => {
+  http = app.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  const address = http.address();
+  if (!address || typeof address === 'string') throw new Error('Missing local TCP address');
+  url = new URL(`http://127.0.0.1:${address.port}/mcp`);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  sweepIdleSessions(Infinity);
+});
+
+afterAll(async () => {
+  http.close();
+  await once(http, 'close');
+});
+
+function clientFor(revision: string): Client {
+  return new Client(
+    { name: 'ris-test', version: '1' },
+    { versionNegotiation: { mode: revision === MODERN ? { pin: MODERN } : 'legacy' } },
+  );
+}
+
+function httpTransport(ip: string): StreamableHTTPClientTransport {
+  return new StreamableHTTPClientTransport(url, {
+    // RIS fetches are mocked separately from the real loopback transport.
+    fetch: networkFetch,
+    requestInit: { headers: { 'x-forwarded-for': ip } },
+  });
+}
+
+describe.each([LEGACY, MODERN])('MCP %s', (revision) => {
+  it.each(['stdio', 'http'])(
+    'serves all tools and both widgets over %s',
+    async (kind) => {
+      const client = clientFor(revision);
+      const transport =
+        kind === 'http'
+          ? httpTransport('192.0.2.1')
+          : new StdioClientTransport({
+              command: process.execPath,
+              args: ['--import', 'tsx', fileURLToPath(new URL('../index.ts', import.meta.url))],
+            });
+      try {
+        await client.connect(transport);
+        expect(client.getNegotiatedProtocolVersion()).toBe(revision);
+        expect(client.getServerVersion()).toEqual({ name: 'ris-mcp', version: VERSION });
+        if (transport instanceof StreamableHTTPClientTransport) {
+          expect(Boolean(transport.sessionId)).toBe(revision === LEGACY);
+          expect(sessions.size).toBe(revision === LEGACY ? 1 : 0);
+        }
+
+        const { tools } = await client.listTools();
+        expect(tools.map((tool) => tool.name).sort()).toEqual([...RIS_TOOL_NAMES].sort());
+        expect(tools.find((tool) => tool.name === 'ris_dokument_abschnitt')?._meta?.ui).toEqual({
+          visibility: ['app'],
+        });
+        const { resources } = await client.listResources();
+        expect(resources.map((item) => item.uri).sort()).toEqual([
+          SEARCH_WIDGET_RESOURCE_URI,
+          VIEWER_WIDGET_RESOURCE_URI,
+        ]);
+        for (const { uri } of resources) {
+          const { contents } = await client.readResource({ uri });
+          expect(contents[0]).toMatchObject({ text: expect.stringContaining('nojs-marker') });
+        }
+        const invalid = await client.callTool({ name: 'ris_dokument', arguments: {} });
+        expect(invalid.isError).toBe(true);
+        expect(invalid._meta?.[RIS_ERROR_META_KEY]).toBe('validation');
+      } finally {
+        if (transport instanceof StreamableHTTPClientTransport && transport.sessionId) {
+          await transport.terminateSession();
+        }
+        await client.close();
+      }
+    },
+    15_000,
+  );
+});
+
+const args = { dokumentnummer: 'NOR12019037' };
+const open = { name: 'ris_dokument', arguments: args };
+const section = { name: 'ris_dokument_abschnitt', arguments: args };
+
+describe('stateless HTTP', () => {
+  it('shares viewer state across requests, isolated by network and cleared on expiry', async () => {
+    const upstream = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected RIS fetch'))
+      .mockResolvedValueOnce(new Response('<p>Original</p>'))
+      .mockResolvedValueOnce(new Response('<p>Andere IP</p>'))
+      .mockResolvedValueOnce(new Response('<p>Neu</p>'));
+    const a = clientFor(MODERN);
+    const b = clientFor(MODERN);
+    try {
+      await a.connect(httpTransport('192.0.2.2'));
+      await b.connect(httpTransport('192.0.2.3'));
+      await a.listTools();
+      const doc = await a.callTool(open);
+      expect(doc.structuredContent).toMatchObject({
+        text: expect.stringContaining('Original'),
+        attribution: expect.any(Object),
+      });
+      expect((await b.callTool(section)).structuredContent).toMatchObject({
+        text: expect.stringContaining('Andere IP'),
+      });
+      expect((await a.callTool(section)).structuredContent).toMatchObject({
+        text: expect.stringContaining('Original'),
+      });
+      expect(upstream).toHaveBeenCalledTimes(2);
+      sweepIdleSessions(Infinity);
+      expect((await a.callTool(section)).structuredContent).toMatchObject({
+        text: expect.stringContaining('Neu'),
+      });
+      expect(upstream).toHaveBeenCalledTimes(3);
+      expect(sessions.size).toBe(0);
+    } finally {
+      await Promise.all([a.close(), b.close()]);
+    }
+  });
+
+  it('keeps number and explicit URL snapshots apart behind the same proxy', async () => {
+    const upstream = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected RIS fetch'))
+      .mockResolvedValueOnce(new Response('<p>Nach Nummer</p>'))
+      .mockResolvedValueOnce(new Response('<p>Nach URL</p>'));
+    const a = clientFor(MODERN);
+    const b = clientFor(MODERN);
+    const mixed = { ...args, url: 'https://www.ris.bka.gv.at/Dokumente/other.html' };
+    try {
+      await a.connect(httpTransport('192.0.2.6'));
+      await b.connect(httpTransport('192.0.2.6'));
+      await a.callTool(open);
+      const doc = await b.callTool({ ...open, arguments: mixed });
+      expect(doc.structuredContent).toMatchObject({ via_url: true, source_url: mixed.url });
+      expect((await a.callTool(section)).structuredContent).toMatchObject({
+        text: expect.stringContaining('Nach Nummer'),
+      });
+      expect((await b.callTool({ ...section, arguments: mixed })).structuredContent).toMatchObject({
+        text: expect.stringContaining('Nach URL'),
+      });
+      expect(upstream).toHaveBeenCalledTimes(2);
+    } finally {
+      await Promise.all([a.close(), b.close()]);
+    }
+  });
+
+  it('counts upstream fetches across requests even without a session', async () => {
+    const upstream = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        async () => new Response('<p>Text</p>', { headers: { 'cache-control': 'no-store' } }),
+      );
+    const client = clientFor(MODERN);
+    try {
+      await client.connect(httpTransport('192.0.2.4'));
+      const batch = {
+        name: 'ris_dokumente',
+        arguments: { dokumentnummern: Array.from({ length: 10 }, (_, i) => 'NOR1201903' + i) },
+      };
+      for (let i = 0; i < 6; i++) expect((await client.callTool(batch)).isError).toBeFalsy();
+      const limited = await client.callTool(open);
+      expect(limited.isError).toBe(true);
+      expect(limited._meta?.[RIS_ERROR_META_KEY]).toBe('client');
+      expect(upstream).toHaveBeenCalledTimes(60);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('cancels the upstream fetch when the HTTP client disconnects', async () => {
+    let signal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_input, init) =>
+        new Promise((_resolve, reject) => {
+          signal = init?.signal ?? undefined;
+          signal?.addEventListener('abort', () => reject(signal?.reason));
+        }),
+    );
+    const client = clientFor(MODERN);
+    try {
+      await client.connect(httpTransport('192.0.2.5'));
+      const controller = new AbortController();
+      const pending = client.callTool(open, { signal: controller.signal });
+      await vi.waitFor(() => expect(signal?.aborted).toBe(false));
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('charges discovery to the network even when a legacy session ID is present', async () => {
+    const post = () =>
+      request(app)
+        .post('/mcp')
+        .set('X-Forwarded-For', '192.0.2.7')
+        .set('Accept', 'application/json, text/event-stream');
+    const clientInfo = { name: 'test', version: '1' };
+    const init = await post().send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: LEGACY, capabilities: {}, clientInfo },
+    });
+    const id = init.headers['mcp-session-id'] as string;
+    expect(sessions.has(id)).toBe(true);
+    expect(init.headers.ratelimit).toContain('remaining=59,');
+    const discovery = await post()
+      .set('Mcp-Session-Id', id)
+      .set('Mcp-Method', 'server/discover')
+      .set('MCP-Protocol-Version', MODERN)
+      .send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'server/discover',
+        params: {
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': MODERN,
+            'io.modelcontextprotocol/clientInfo': clientInfo,
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+        },
+      });
+    expect(discovery.status).toBe(200);
+    expect(discovery.headers.ratelimit).toContain('remaining=58,');
+    expect(discovery.headers['mcp-session-id']).toBeUndefined();
+    expect(discovery.body.result.supportedVersions).toContain(MODERN);
+  });
+
+  it('keeps malformed modern requests out of the session transport', async () => {
+    const response = await request(app)
+      .post('/mcp')
+      .set('Accept', 'application/json, text/event-stream')
+      .set('MCP-Protocol-Version', MODERN)
+      .set('Mcp-Method', 'tools/list')
+      .set('Mcp-Session-Id', 'unknown')
+      .send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe(-32602);
+    expect(sessions.size).toBe(0);
+  });
+});

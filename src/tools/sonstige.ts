@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchSonstige } from '../client.js';
@@ -55,7 +55,7 @@ Example queries:
   - applikation="Upts", partei="SPÖ - Sozialdemokratische Partei Österreichs"
   - applikation="KmGer", kmger_typ="Geschaeftsordnung"
   - applikation="Avsv", dokumentart="Richtlinie"`,
-      inputSchema: {
+      inputSchema: z.object({
         applikation: z
           .enum(['PruefGewO', 'Avsv', 'Spg', 'Avn', 'KmGer', 'Upts', 'Mrp', 'Erlaesse'])
           .describe(
@@ -150,12 +150,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         applikation,
         suchworte,
@@ -315,7 +315,7 @@ Example queries:
         searchSonstige,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_sonstige', args),
       );
     },

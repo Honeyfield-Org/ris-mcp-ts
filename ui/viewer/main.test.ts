@@ -482,6 +482,16 @@ describe('rung 1: the mounting result arrives as structured content', () => {
     expect(text()).toContain('Erster Abschnitt.');
   });
 
+  it('repeats an explicitly supplied URL alongside the document number', async () => {
+    const url = 'https://www.ris.bka.gv.at/Dokumente/other.html';
+    await mount();
+    deliver(structuredPayload({ via_url: true, source_url: url }));
+    await connect();
+    expect(calls()).toEqual([
+      { name: 'ris_dokument_abschnitt', arguments: { dokumentnummer: 'BVWGT_1', url, offset: 0 } },
+    ]);
+  });
+
   it('addresses a document with no Dokumentnummer by its source URL', async () => {
     const url = 'https://www.ris.bka.gv.at/Dokumente/Bvwg/BVWGT_1/BVWGT_1.html';
 
@@ -489,9 +499,6 @@ describe('rung 1: the mounting result arrives as structured content', () => {
     deliver(structuredPayload({ dokumentnummer: undefined, source_url: url }));
     await connect();
 
-    // Never both identifiers: the chunk tool given a `url` resolves through the
-    // URL branch of the loader, which builds a different metadata header and
-    // shifts every offset the viewer holds.
     expect(calls()).toEqual([{ name: 'ris_dokument_abschnitt', arguments: { url, offset: 0 } }]);
   });
 
@@ -1018,6 +1025,20 @@ describe('reopening a conversation', () => {
     expect(view().querySelector('.ris-doc-title')?.textContent).toBe('BVwG W176 2342256-1');
     expect(calls()).toEqual([
       { name: 'ris_dokument_abschnitt', arguments: { dokumentnummer: 'NOR12019037', offset: 737 } },
+    ]);
+  });
+
+  it('discards a stored position for the same number opened from another URL', async () => {
+    hostHolding({ ...snapshot, url: 'https://www.ris.bka.gv.at/Dokumente/other.html' });
+    await mount();
+    deliverInput?.({ dokumentnummer: snapshot.dokumentnummer });
+    deliver(emptyPayload());
+    await connect();
+    expect(calls()).toEqual([
+      {
+        name: 'ris_dokument_abschnitt',
+        arguments: { dokumentnummer: snapshot.dokumentnummer, offset: 0 },
+      },
     ]);
   });
 

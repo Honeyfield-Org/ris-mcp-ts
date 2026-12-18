@@ -105,15 +105,31 @@ jobs:
               -H 'Content-Type: application/json' \
               -H 'Accept: application/json, text/event-stream' \
               -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci-verify","version":"1.0.0"}}}' || true)
-            LIVE=$(echo "$BODY" | grep -o '"version":"[^"]*"' | tail -1 | cut -d'"' -f4)
+            LIVE=$(echo "$BODY" | grep -o '"version":"[^"]*"' | tail -1 | cut -d'"' -f4 || true)
             echo "attempt $i: live version = '$LIVE'"
             # Semver tags must match exactly; non-semver tags (e.g. rollback
             # anchors) only need a responsive server.
-            if echo "$IMAGE_TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-              [ "$LIVE" = "$IMAGE_TAG" ] && exit 0
+            if [[ "$IMAGE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              [ "$LIVE" = "$IMAGE_TAG" ] || continue
+              # v1 rollback images only know initialize. On v2 also check
+              # that the proxy forwards the discovery headers and envelope.
+              if [[ "$IMAGE_TAG" == 2.* ]]; then
+                DISCOVERY=$(curl -fsS -m 15 -X POST "$MCP_URL" \
+                  -H 'Content-Type: application/json' \
+                  -H 'Accept: application/json, text/event-stream' \
+                  -H 'MCP-Protocol-Version: 2026-07-28' \
+                  -H 'Mcp-Method: server/discover' \
+                  -d '{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"ci-verify","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}' || true)
+                [ -n "$DISCOVERY" ] || continue
+                jq -e --arg version "$IMAGE_TAG" '
+                  .result._meta["io.modelcontextprotocol/serverInfo"].version == $version and
+                  (.result.supportedVersions | index("2026-07-28") != null)
+                ' <<< "$DISCOVERY" >/dev/null || continue
+              fi
+              exit 0
             else
               [ -n "$LIVE" ] && exit 0
             fi
           done
-          echo "::error::Live version '$LIVE' does not match deployed tag '$IMAGE_TAG'"
+          echo "::error::MCP handshake verification failed for tag '$IMAGE_TAG' (initialize returned '$LIVE')"
           exit 1

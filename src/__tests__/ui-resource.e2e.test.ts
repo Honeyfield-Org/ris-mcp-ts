@@ -12,17 +12,17 @@
  * both of those places and assert it is absent from the tools.
  */
 
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
-import { server } from '../server.js';
+import { createServer } from '../server.js';
 
 // =============================================================================
 // Setup: MCP Client connected to server via InMemoryTransport
 // =============================================================================
 
+const server = createServer();
 let client: Client;
 let clientTransport: InMemoryTransport;
 let serverTransport: InMemoryTransport;

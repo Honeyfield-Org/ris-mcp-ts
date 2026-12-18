@@ -91,6 +91,7 @@ export interface DocumentChunk {
  * continues. It renders immediately and the canonical series replaces it.
  */
 export interface DocumentResult {
+  via_url?: boolean;
   text: string;
   total_length: number;
   outline?: OutlineEntry[];
@@ -123,17 +124,16 @@ export interface MountDocument {
 /**
  * Normalise a validated `ris_dokument` payload into what the viewer renders.
  *
- * Exactly one identifier travels on, never both: `ris_dokument_abschnitt` given
- * a `url` resolves through the URL branch of the shared loader even when a
- * Dokumentnummer is also present, which builds a different metadata header — and
- * a header of a different length shifts every offset the viewer holds.
+ * Repeat the inputs that selected the original rendering. A number lookup
+ * also returns a source URL, but passing that resolved URL back changes the
+ * metadata header and shifts every offset. Only via_url indicates mixed input.
  */
 export function toMountDocument(result: DocumentResult): MountDocument {
-  const key: DocumentKey = result.dokumentnummer
-    ? { dokumentnummer: result.dokumentnummer }
-    : result.source_url
-      ? { url: result.source_url }
-      : {};
+  const key: DocumentKey = {};
+  if (result.dokumentnummer) key.dokumentnummer = result.dokumentnummer;
+  if (result.source_url && (!result.dokumentnummer || result.via_url === true)) {
+    key.url = result.source_url;
+  }
 
   return {
     text: result.text,

@@ -8,19 +8,18 @@
  * against the declared `outputSchema` on both ends.
  *
  * Each test gets its own `McpServer`, and with it its own document cache — the
- * cache is a closure over `registerAllTools()`, which is exactly how a session
+ * cache is a closure over `registerRisTools()`, which is exactly how a session
  * gets one on HTTP. `fetch` is stubbed and counted: "a cache hit costs no RIS
  * request" is the claim the whole design rests on, and counting the calls is the
  * only way to see the difference between a hit and a fast miss.
  */
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { McpServer } from '@modelcontextprotocol/server';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import { loadDocument } from '../document-loader.js';
-import { registerAllTools } from '../tools/index.js';
+import { registerRisTools } from '../library.js';
 
 // =============================================================================
 // Setup
@@ -78,7 +77,7 @@ beforeEach(async () => {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
   server = new McpServer({ name: 'ris-mcp-test', version: '0.0.0' });
-  registerAllTools(server);
+  registerRisTools(server);
 
   client = new Client({ name: 'test-client', version: '1.0.0' });
   await server.connect(serverTransport);

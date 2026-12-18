@@ -42,6 +42,14 @@ The server translates these natural language requests into structured API calls 
 - **Markdown and JSON** output formats
 - **Free and open** — uses Austria's Open Government Data API, no API key needed
 
+## Protocol compatibility
+
+Version 2 uses the [MCP TypeScript SDK v2](https://ts.sdk.modelcontextprotocol.io/v2/migration/support-2026-07-28.html)
+and MCP Apps v2. Both stdio and Streamable HTTP support the 2026-07-28 protocol
+and older clients that start with `initialize`. Existing client commands and
+the `/mcp` path stay the same. Reverse proxies must forward the MCP headers,
+including `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version`.
+
 ## Quick Start
 
 Run directly without installation:
@@ -610,11 +618,15 @@ Self-hosters whose client accepts larger results can raise the budget with the
 
 ## Use as a Library
 
-Hosts that run their own MCP server (for example a metered gateway) can register the RIS tools without the
-bundled transports:
+**Breaking change for library hosts.** Version 2 requires a server from
+`@modelcontextprotocol/server` v2. Migrate the host and the RIS library together.
+Wrappers receive the SDK's `ServerContext`. Use `ctx.mcpReq.signal` for cancellation
+and `ctx.http?.authInfo` for HTTP authentication.
+
+Hosts that own their server can register the tools without the bundled transports.
 
 ```ts
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer } from '@modelcontextprotocol/server';
 import { createRisStats, registerRisTools, RIS_ERROR_META_KEY, UNCOUNTED_TOOLS } from 'ris-mcp-ts/library';
 
 const server = new McpServer({ name: 'my-host', version: '1.0.0' });
@@ -622,7 +634,7 @@ const stats = createRisStats();
 registerRisTools(server, {
   stats, // optional counters, readable after calls
   fetch: (url, init) => fetch(url, init), // every RIS request of a tool call goes through here (cache, rate limit)
-  wrapHandler: (toolName, handler) => async (args, extra) => handler(args, extra), // auth, quota, logging
+  wrapHandler: (toolName, handler) => async (args, ctx) => handler(args, ctx), // auth, quota, logging
   // documentCache: share one cache across per-request servers in stateless hosting
 });
 ```
@@ -630,21 +642,28 @@ registerRisTools(server, {
 - Every successful result carries the CC BY 4.0 attribution (text block and `structuredContent.attribution`);
   every tool description says that only the authentic RIS promulgations are legally binding.
 - Failed calls carry their kind in `result._meta[RIS_ERROR_META_KEY]`: `timeout`, `upstream` (RIS 5xx or network),
-  `client` (RIS 4xx or the HTTP session limit), `parsing`, `validation` or `internal`. Hosts can
+  `client` (RIS 4xx or the HTTP fetch limit), `parsing`, `validation` or `internal`. Hosts can
   use these categories to exclude RIS outages from billing.
 - `UNCOUNTED_TOOLS` lists app-only helpers (`ris_dokument_abschnitt`) a host should not bill again.
 
 ### Caching and parallel calls
 
-Each server registration has its own pending requests and HTTP cache state. On HTTP this is one
-session, on stdio one process. Keep registrations and injected document caches separate for users
-whose upstream credentials or data differ. A supplied `wrapHandler` still runs for every tool call,
-including cache hits. A batch counts as one tool call and can request up to ten distinct documents.
+A single call to `registerRisTools` creates a registration with its own caches and pending requests.
+If your host uses a new server per HTTP request, keep one `createRisToolRegistration(options)`
+callback per authenticated principal and call it on each new server. This preserves paging,
+HTTP validators and concurrency limits. Keep registrations and injected document caches separate
+for users whose credentials or data differ. A supplied `wrapHandler` still runs on cache hits.
+
+The bundled HTTP server uses a session for older clients. The 2026-07-28 protocol is stateless,
+so the public server groups its caches and both rate limits by client IP (IPv6 subnet).
+Users behind the same proxy can share this budget. The server trusts one proxy hop.
+For these shared caches, the viewer repeats the exact lookup inputs. A number paired with an
+explicit URL has its own cache entry. On stdio each connection has its own registration.
 
 - Four document loads can run at once across batches, single calls and viewer misses. Identical
   pending lookups share a request. Cancelling one caller leaves the others running.
 - The HTTP server limits incoming MCP requests to 60 per minute and separately allows 60 RIS fetch
-  calls per session in any 60 seconds. A batch of ten can require 30 fetches before retries and
+  calls per registration in any 60 seconds. A batch of ten can require 30 fetches before retries and
   redirects. Cache hits cost no fetches. If the budget runs out, the batch retains successful items
   and reports errors for any remaining downloads. Library hosts can enforce their own limits through
   the `fetch` hook. The HTTP limits do not apply to stdio.

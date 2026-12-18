@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchLandesrecht } from '../client.js';
@@ -37,7 +37,7 @@ Example queries:
   - bundesland="Tirol" -> Filter by state (currently only Tirol has data)
   - kundmachungsnummer="25" -> Search by publication number
   - kundmachungsdatum_von="2024-01-01", kundmachungsdatum_bis="2024-12-31" -> Date range`,
-      inputSchema: {
+      inputSchema: z.object({
         suchworte: z.string().max(1000).optional().describe('Full-text search terms'),
         titel: z.string().max(500).optional().describe('Search in title'),
         bundesland: z
@@ -53,12 +53,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         suchworte,
         titel,
@@ -105,7 +105,7 @@ Example queries:
         searchLandesrecht,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_verordnungen', args),
       );
     },

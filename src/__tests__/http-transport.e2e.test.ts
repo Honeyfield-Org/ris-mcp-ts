@@ -2,13 +2,13 @@
  * Real-transport tests for the HTTP entry point (src/http.ts).
  *
  * Deliberately does NOT mock the MCP SDK: http.test.ts replaces both McpServer
- * and StreamableHTTPServerTransport with fakes, so it verifies our Express
+ * and NodeStreamableHTTPServerTransport with fakes, so it verifies our Express
  * wiring but never the actual session/transport semantics. A behavior change in
  * the SDK would slip through CI unnoticed.
  *
- * These are characterization tests — they pin down what the real SDK (1.30)
- * does today: SSE-framed responses, 202 for notifications, 404 for unknown
- * sessions, 415 for a non-JSON Content-Type.
+ * These tests pin the session-based protocol on SDK v2, including
+ * SSE-framed responses, 202 for notifications, 404 for unknown sessions
+ * and 415 for a non-JSON Content-Type.
  *
  * No network access: every request is served in-process by supertest.
  */
@@ -269,7 +269,7 @@ describe('HTTP transport against the real MCP SDK', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // 5. Content-Type enforcement (SDK 1.30 strict parsing)
+  // 5. Content-Type enforcement
   // ---------------------------------------------------------------------------
 
   describe('Content-Type enforcement', () => {

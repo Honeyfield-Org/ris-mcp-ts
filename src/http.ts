@@ -7,15 +7,21 @@
 
 import crypto from 'node:crypto';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import {
+  type NodeMcpRequestHandler,
+  NodeStreamableHTTPServerTransport,
+  toNodeHandler,
+  toWebRequest,
+} from '@modelcontextprotocol/node';
+import { createMcpHandler, isLegacyRequest } from '@modelcontextprotocol/server';
 import type { Express, NextFunction, Request, Response } from 'express';
 import express from 'express';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
 import { SessionRateLimitError } from './client.js';
 import type { FetchLike } from './fetch-context.js';
-import { registerAllTools } from './tools/index.js';
+import { createRisToolRegistration } from './library.js';
+import { createServer } from './server.js';
 import { VERSION } from './version.js';
 
 // Re-exported for backward compatibility: VERSION now lives in version.js
@@ -29,7 +35,7 @@ export const SESSION_SWEEP_INTERVAL_MS = 5 * 60 * 1000; // check every 5 min
 export const MAX_SESSIONS = 100; // hard upper bound
 
 interface SessionEntry {
-  transport: StreamableHTTPServerTransport;
+  transport: NodeStreamableHTTPServerTransport;
   lastActivity: number;
 }
 
@@ -84,7 +90,7 @@ app.use('/mcp', validateOrigin);
 // A single batch can trigger ten direct loads, ten fallback searches and ten
 // content downloads, plus retries and redirects. Charge each fetch at dispatch,
 // after the cache and SingleFlight. Each HTTP registration owns its own window.
-function createSessionFetch(): FetchLike {
+function createLimitedFetch(): FetchLike {
   const starts: number[] = [];
   // Reject synchronously before risFetch counts a dispatched request.
   return (url, init) => {
@@ -97,6 +103,21 @@ function createSessionFetch(): FetchLike {
   };
 }
 
+function networkKey(req: Request): string {
+  return req.ip ? ipKeyGenerator(req.ip) : 'unknown';
+}
+
+// Let the SDK classify the envelope, including malformed claims and header
+// mismatches. Legacy session IDs must never select the budget of a modern call.
+// Skip unparsed bodies so the transport can still reject their media type.
+app.post('/mcp', async (req, res, next) => {
+  if (req.body !== undefined) {
+    const probe = await toWebRequest(req, req.body);
+    res.locals.modern = !(await isLegacyRequest(probe, req.body));
+  }
+  next();
+});
+
 // The incoming limit also covers calls served entirely from the viewer cache.
 export const mcpLimiter = rateLimit({
   windowMs: 60_000,
@@ -107,16 +128,55 @@ export const mcpLimiter = rateLimit({
   // otherwise a client would get a fresh bucket per request simply by sending a
   // random id. Everything else falls back to the client IP; ipKeyGenerator
   // buckets IPv6 addresses by subnet so those cannot be rotated either.
-  keyGenerator: (req) => {
+  keyGenerator: (req, res) => {
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
-    if (sessionId && sessions.has(sessionId)) {
+    if (!res.locals.modern && sessionId && sessions.has(sessionId)) {
       return sessionId;
     }
-    return req.ip ? ipKeyGenerator(req.ip) : 'unknown';
+    return networkKey(req);
   },
   message: { error: 'Zu viele Anfragen. Bitte später erneut versuchen.' },
 });
 app.use('/mcp', mcpLimiter);
+
+// 2026 HTTP has no session. Use the same network key as the inbound
+// limiter for public RIS data and outbound quotas. Keep only the registration
+// between requests: createMcpHandler requires a new server on every call.
+interface ModernEndpoint {
+  handle: NodeMcpRequestHandler;
+  close: () => Promise<void>;
+  lastActivity: number;
+}
+
+function createModernEndpoint(): ModernEndpoint {
+  const register = createRisToolRegistration({ fetch: createLimitedFetch(), viewerKeys: 'exact' });
+  const handler = createMcpHandler(() => createServer(register), { legacy: 'reject' });
+  return { handle: toNodeHandler(handler), close: handler.close, lastActivity: Date.now() };
+}
+
+const modernEndpoints = new Map<string, ModernEndpoint>();
+
+function modernEndpoint(key: string): ModernEndpoint {
+  let endpoint = modernEndpoints.get(key);
+  if (endpoint) {
+    modernEndpoints.delete(key);
+    endpoint.lastActivity = Date.now();
+  } else {
+    if (modernEndpoints.size >= MAX_SESSIONS) {
+      const oldest = modernEndpoints.keys().next().value;
+      if (oldest !== undefined) closeModernEndpoint(oldest);
+    }
+    endpoint = createModernEndpoint();
+  }
+  modernEndpoints.set(key, endpoint);
+  return endpoint;
+}
+
+function closeModernEndpoint(key: string): void {
+  const endpoint = modernEndpoints.get(key);
+  modernEndpoints.delete(key);
+  void endpoint?.close();
+}
 
 /**
  * Close a transport and drop it from the session map. Idempotent: the
@@ -153,7 +213,10 @@ function evictOldestSession(): void {
  * Store a session, enforcing the MAX_SESSIONS cap. If the map is full and the
  * id is new, the oldest session is evicted first (H1).
  */
-export function registerSession(sessionId: string, transport: StreamableHTTPServerTransport): void {
+export function registerSession(
+  sessionId: string,
+  transport: NodeStreamableHTTPServerTransport,
+): void {
   if (!sessions.has(sessionId) && sessions.size >= MAX_SESSIONS) {
     evictOldestSession();
   }
@@ -165,6 +228,9 @@ export function registerSession(sessionId: string, transport: StreamableHTTPServ
  * Returns the number of evicted sessions. Exported for testability.
  */
 export function sweepIdleSessions(now: number = Date.now()): number {
+  for (const [key, endpoint] of modernEndpoints) {
+    if (now - endpoint.lastActivity > SESSION_IDLE_TIMEOUT_MS) closeModernEndpoint(key);
+  }
   let evicted = 0;
   for (const [id, entry] of sessions) {
     if (now - entry.lastActivity > SESSION_IDLE_TIMEOUT_MS) {
@@ -204,8 +270,13 @@ app.get('/health', (_req: Request, res: Response) => {
   });
 });
 
-// MCP endpoint — POST creates or reuses sessions, GET/DELETE require existing session
+// Modern requests use only POST. Session creation, reuse, GET and DELETE are legacy.
 app.post('/mcp', async (req: Request, res: Response) => {
+  if (res.locals.modern) {
+    await modernEndpoint(networkKey(req)).handle(req, res, req.body);
+    return;
+  }
+
   const sessionId = req.headers['mcp-session-id'] as string | undefined;
 
   // Reuse existing session
@@ -222,12 +293,10 @@ app.post('/mcp', async (req: Request, res: Response) => {
   }
 
   // Create new session
-  const transport = new StreamableHTTPServerTransport({
+  const transport = new NodeStreamableHTTPServerTransport({
     sessionIdGenerator: (): string => crypto.randomUUID(),
   });
-  const server = new McpServer({ name: 'ris-mcp', version: VERSION });
-
-  registerAllTools(server, { fetch: createSessionFetch() });
+  const server = createServer(createRisToolRegistration({ fetch: createLimitedFetch() }));
 
   transport.onclose = (): void => {
     if (transport.sessionId) {
@@ -295,6 +364,7 @@ if (process.env.NODE_ENV !== 'test') {
   const shutdown = (signal: string): void => {
     console.log(`${signal} empfangen — Server wird heruntergefahren…`);
     clearInterval(sweepTimer);
+    for (const key of modernEndpoints.keys()) closeModernEndpoint(key);
     for (const [id, entry] of sessions) {
       closeSession(id, entry);
     }

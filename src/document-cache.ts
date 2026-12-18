@@ -6,11 +6,10 @@
  * produce a different metadata header and shift every offset. The cache is what
  * makes that string outlive a single tool call.
  *
- * It is created per `registerAllTools()` call, which means per session on HTTP
- * and per process on stdio, and is bounded by a character budget rather than by
- * entry count alone: with `MAX_SESSIONS = 100` any per-session entry limit is
- * multiplied by a hundred, and RIS documents differ in size by two orders of
- * magnitude.
+ * One registration owns this cache. HTTP registrations belong to a legacy
+ * session or a network bucket, and stdio registrations to a connection.
+ * Bound characters as well as entry count since RIS documents vary widely
+ * in size and the HTTP server keeps multiple registrations alive.
  */
 
 import type { OutlineEntry } from './formatting.js';

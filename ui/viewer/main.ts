@@ -880,12 +880,7 @@ function restoreFrom(snapshot: ViewerSnapshot): void {
 
 /** Whether a stored snapshot describes the document the mounting call named. */
 function sameDocument(snapshot: ViewerSnapshot, key: DocumentKey): boolean {
-  if (snapshot.dokumentnummer && key.dokumentnummer) {
-    return snapshot.dokumentnummer === key.dokumentnummer;
-  }
-  if (snapshot.url && key.url) return snapshot.url === key.url;
-
-  return false;
+  return snapshot.dokumentnummer === key.dokumentnummer && snapshot.url === key.url;
 }
 
 /**
