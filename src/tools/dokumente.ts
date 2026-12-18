@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { ATTRIBUTION, ATTRIBUTION_BLOCK } from '../attribution.js';
@@ -72,23 +72,26 @@ export function registerDokumenteTool(server: McpServer, documents: DocumentServ
       title: 'Mehrere Dokumente abrufen',
       description:
         'Compare 1–10 RIS documents by number. Returns ordered Markdown excerpts and individual errors within a shared 25,000-character budget. Use ris_dokument for a longer excerpt and the viewer.',
-      inputSchema: {
+      inputSchema: z.object({
         dokumentnummern: z
           .array(z.string().regex(/^[A-Z][A-Z0-9_]{4,49}$/))
           .min(1)
           .max(10)
           .describe('RIS document numbers in the desired result order'),
-      },
-      outputSchema: { documents: z.array(itemSchema), attribution: AttributionSchema.optional() },
+      }),
+      outputSchema: z.object({
+        documents: z.array(itemSchema),
+        attribution: AttributionSchema.optional(),
+      }),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
     },
-    async ({ dokumentnummern }, extra) => {
+    async ({ dokumentnummern }, ctx) => {
       const budget = Math.floor((CHARACTER_LIMIT - envelope) / dokumentnummern.length);
       async function read(dokumentnummer: string): Promise<Item> {
         try {
           const loaded = await documents.load(
             { dokumentnummer, responseFormat: 'markdown' },
-            extra.signal,
+            ctx.mcpReq.signal,
             'batch',
           );
           if (!loaded.success) return failure(dokumentnummer, loaded.kind, loaded.error, budget);
@@ -107,7 +110,7 @@ export function registerDokumenteTool(server: McpServer, documents: DocumentServ
           item.truncated = item.text.length < text.length;
           return item;
         } catch (error) {
-          extra.signal.throwIfAborted();
+          ctx.mcpReq.signal.throwIfAborted();
           return failure(dokumentnummer, risErrorKind(error), formatErrorResponse(error), budget);
         }
       }

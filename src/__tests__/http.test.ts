@@ -1,14 +1,14 @@
 /**
  * Tests for the HTTP transport layer (src/http.ts).
  *
- * RED phase: These tests define the expected behavior of the Express-based
- * MCP HTTP server. They should FAIL until http.ts is implemented.
+ * These tests isolate Express middleware and legacy session management.
+ * protocols.e2e.test.ts covers both protocols using real SDK clients.
  */
 
 import crypto from 'node:crypto';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
+import { McpServer } from '@modelcontextprotocol/server';
 import request from 'supertest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -22,7 +22,7 @@ import {
   sweepIdleSessions,
   registerSession,
 } from '../http.js';
-import { registerAllTools } from '../tools/index.js';
+import { registerToolsOn } from '../tools/index.js';
 
 // ---------------------------------------------------------------------------
 // Mocks — vi.mock calls are hoisted by vitest above all imports
@@ -32,14 +32,16 @@ const mockHandleRequest = vi.fn();
 const mockTransportClose = vi.fn();
 let capturedOnClose: (() => void) | undefined;
 
-vi.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
+vi.mock(import('@modelcontextprotocol/server'), async (importOriginal) => ({
+  ...(await importOriginal()),
   McpServer: vi.fn().mockImplementation(function () {
-    return { connect: vi.fn().mockResolvedValue(undefined) };
+    return { connect: vi.fn().mockResolvedValue(undefined), registerTool: vi.fn() };
   }),
 }));
 
-vi.mock('@modelcontextprotocol/sdk/server/streamableHttp.js', () => ({
-  StreamableHTTPServerTransport: vi.fn().mockImplementation(function () {
+vi.mock(import('@modelcontextprotocol/node'), async (importOriginal) => ({
+  ...(await importOriginal()),
+  NodeStreamableHTTPServerTransport: vi.fn().mockImplementation(function () {
     const transport = {
       handleRequest: mockHandleRequest,
       close: mockTransportClose,
@@ -62,7 +64,7 @@ vi.mock('@modelcontextprotocol/sdk/server/streamableHttp.js', () => ({
 }));
 
 vi.mock('../tools/index.js', () => ({
-  registerAllTools: vi.fn(),
+  registerToolsOn: vi.fn(),
 }));
 
 // =============================================================================
@@ -124,10 +126,10 @@ describe('HTTP transport (http.ts)', () => {
       await request(app).post('/mcp').send({ jsonrpc: '2.0', method: 'initialize', id: 1 });
 
       expect(McpServer).toHaveBeenCalled();
-      expect(StreamableHTTPServerTransport).toHaveBeenCalled();
+      expect(NodeStreamableHTTPServerTransport).toHaveBeenCalled();
     });
 
-    it('should call registerAllTools with the new server', async () => {
+    it('should call registerToolsOn with the new server', async () => {
       mockHandleRequest.mockImplementation(
         (_req: unknown, res: { writeHead: (code: number) => void; end: () => void }) => {
           res.writeHead(200);
@@ -137,7 +139,7 @@ describe('HTTP transport (http.ts)', () => {
 
       await request(app).post('/mcp').send({ jsonrpc: '2.0', method: 'initialize', id: 1 });
 
-      expect(registerAllTools).toHaveBeenCalled();
+      expect(registerToolsOn).toHaveBeenCalled();
     });
 
     it('should store the session in the sessions map', async () => {

@@ -42,6 +42,14 @@ The server translates these natural language requests into structured API calls 
 - **Markdown and JSON** output formats
 - **Free and open** — uses Austria's Open Government Data API, no API key needed
 
+## Protocol compatibility
+
+Version 2 uses the [MCP TypeScript SDK v2](https://ts.sdk.modelcontextprotocol.io/v2/migration/support-2026-07-28.html)
+and MCP Apps v2. Both stdio and Streamable HTTP support the 2026-07-28 protocol
+and older clients that start with `initialize`. Existing client commands and
+the `/mcp` path stay the same. Reverse proxies must forward the MCP headers,
+including `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version`.
+
 ## Quick Start
 
 Run directly without installation:
@@ -610,11 +618,15 @@ Self-hosters whose client accepts larger results can raise the budget with the
 
 ## Use as a Library
 
-Hosts that run their own MCP server (for example a metered gateway) can register the RIS tools without the
-bundled transports:
+**Breaking change for library hosts.** Version 2 requires a server from
+`@modelcontextprotocol/server` v2. Migrate the host and the RIS library together.
+Wrappers receive the SDK's `ServerContext`. Use `ctx.mcpReq.signal` for cancellation
+and `ctx.http?.authInfo` for HTTP authentication.
+
+Hosts that own their server can register the tools without the bundled transports.
 
 ```ts
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer } from '@modelcontextprotocol/server';
 import { createRisStats, registerRisTools, RIS_ERROR_META_KEY, UNCOUNTED_TOOLS } from 'ris-mcp-ts/library';
 
 const server = new McpServer({ name: 'my-host', version: '1.0.0' });
@@ -622,7 +634,7 @@ const stats = createRisStats();
 registerRisTools(server, {
   stats, // optional counters, readable after calls
   fetch: (url, init) => fetch(url, init), // every RIS request of a tool call goes through here (cache, rate limit)
-  wrapHandler: (toolName, handler) => async (args, extra) => handler(args, extra), // auth, quota, logging
+  wrapHandler: (toolName, handler) => async (args, ctx) => handler(args, ctx), // auth, quota, logging
   // documentCache: share one cache across per-request servers in stateless hosting
 });
 ```
@@ -630,26 +642,41 @@ registerRisTools(server, {
 - Every successful result carries the CC BY 4.0 attribution (text block and `structuredContent.attribution`);
   every tool description says that only the authentic RIS promulgations are legally binding.
 - Failed calls carry their kind in `result._meta[RIS_ERROR_META_KEY]`: `timeout`, `upstream` (RIS 5xx or network),
-  `client` (RIS 4xx or the HTTP session limit), `parsing`, `validation` or `internal`. Hosts can
+  `client` (RIS 4xx or the HTTP fetch limit), `parsing`, `validation` or `internal`. Hosts can
   use these categories to exclude RIS outages from billing.
 - `UNCOUNTED_TOOLS` lists app-only helpers (`ris_dokument_abschnitt`) a host should not bill again.
 
 ### Caching and parallel calls
 
-Each server registration has its own pending requests and HTTP cache state. On HTTP this is one
-session, on stdio one process. Keep registrations and injected document caches separate for users
-whose upstream credentials or data differ. A supplied `wrapHandler` still runs for every tool call,
-including cache hits. A batch counts as one tool call and can request up to ten distinct documents.
+A single call to `registerRisTools` creates a registration with its own caches and pending requests.
+If your host uses a new server per HTTP request, keep one `createRisToolRegistration(options)`
+callback per authenticated principal and call it on each new server. This preserves paging,
+HTTP validators and concurrency limits. Keep registrations and injected document caches separate
+for users whose credentials or data differ. A supplied `wrapHandler` still runs on cache hits.
 
-- Four document loads can run at once across batches, single calls and viewer misses. Identical
-  pending lookups share a request. Cancelling one caller leaves the others running.
-- The HTTP server limits incoming MCP requests to 60 per minute and separately allows 60 RIS fetch
-  calls per session in any 60 seconds. A batch of ten can require 30 fetches before retries and
-  redirects. Cache hits cost no fetches. If the budget runs out, the batch retains successful items
-  and reports errors for any remaining downloads. Library hosts can enforce their own limits through
-  the `fetch` hook. The HTTP limits do not apply to stdio.
-- The viewer keeps the original Markdown and offsets for ten minutes from the last successful open,
-  subject to a shared limit of ten documents and one million text characters. Reopening renews the
+The bundled HTTP server trusts one proxy hop. Older clients receive a session. MCP 2026-07-28
+uses stateless HTTP, so readers behind the same proxy or hosted connector can share one IP
+or IPv6 subnet. The server allows four times the session capacity for these networks.
+Only an authenticated host can reliably assign a separate allowance to each reader.
+
+| HTTP scope | MCP requests per minute | RIS fetches per rolling 60 seconds | Cached documents | Cached text characters |
+| --- | ---: | ---: | ---: | ---: |
+| Legacy session | 60 | 60 | 10 | 1,000,000 |
+| 2026-07-28 network | 240 | 240 | 40 | 4,000,000 |
+
+Across both protocols the HTTP server caches at most 100 million document characters.
+It keeps up to 100 legacy sessions and 100 network registrations. Removing a network registration
+leaves active calls and its rolling fetch allowance intact. The viewer repeats the exact lookup
+inputs so a number paired with an explicit URL has its own cache entry. On stdio each connection
+has its own registration and the HTTP rate limits do not apply.
+
+- Four document loads can run at once per registration across batches, single calls and viewer misses.
+  Identical pending lookups share a request. Cancelling one caller leaves the others running.
+- A batch of ten can require 30 fetches before retries and redirects. Cache hits cost no fetches.
+  If the budget runs out, the batch retains successful items and reports errors for any remaining
+  downloads. Library hosts can enforce their own limits through the `fetch` hook.
+- The viewer keeps the original Markdown and offsets for up to ten minutes from the last successful open.
+  The default library and stdio cache holds ten documents or one million characters. Reopening renews the
   paging window without extending HTTP freshness. Batch entries use spare capacity and are evicted
   first. Custom caches can opt into batch writes via `setBatch(key, value, alias)` and implement
   `delete(key)` to invalidate old snapshots when a viewer opens a `no-store` response. A batch
@@ -669,7 +696,7 @@ including cache hits. A batch counts as one tool call and can request up to ten 
 
 ### Prerequisites
 
-- Node.js >= 20.19.0 (required by the Vite 7 widget build)
+- Node.js >= 20.19.0 for the server and build. For the full checks including jsdom 30, use Node 22.22.2+ on the 22.x line, 24.15+ on the 24.x line, or 26+.
 
 ### Setup
 

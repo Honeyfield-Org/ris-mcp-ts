@@ -7,16 +7,16 @@
  * 3. Enum restrictions: z.enum() on applikation/gericht parameters
  */
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 
-import { server } from '../server.js';
+import { createServer } from '../server.js';
 
 // =============================================================================
 // Setup: MCP Client connected to server via InMemoryTransport
 // =============================================================================
 
+const server = createServer();
 let client: Client;
 let clientTransport: InMemoryTransport;
 let serverTransport: InMemoryTransport;

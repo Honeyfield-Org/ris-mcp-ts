@@ -238,7 +238,7 @@ export type SearchFunction = (
  * prose.
  * Error results carry no structured payload — there is no result to describe.
  *
- * `signal` is the MCP request's cancellation signal (`extra.signal`). It reaches
+ * `signal` is the MCP request's cancellation signal (`ctx.mcpReq.signal`). It reaches
  * the outbound RIS request so an abandoned call stops upstream too; a cancelled
  * request then propagates the abort instead of being reported as a tool error,
  * since nobody is waiting to read it.

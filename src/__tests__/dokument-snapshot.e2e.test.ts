@@ -25,12 +25,11 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 
 import { ATTRIBUTION, ATTRIBUTION_BLOCK } from '../attribution.js';
-import { server } from '../server.js';
+import { createServer } from '../server.js';
 /** The text block minus the CC BY 4.0 attribution line `library.ts` appends. */
 function withoutAttribution(text: string): string {
   const suffix = `\n\n---\n${ATTRIBUTION_BLOCK}`;
@@ -42,6 +41,7 @@ function withoutAttribution(text: string): string {
 // Setup
 // =============================================================================
 
+const server = createServer();
 let client: Client;
 
 beforeAll(async () => {

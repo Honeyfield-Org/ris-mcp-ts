@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchHistory } from '../client.js';
@@ -44,7 +44,7 @@ Available applications (30 total):
 Example queries:
   - applikation="Bundesnormen", aenderungen_von="2024-01-01", aenderungen_bis="2024-01-31"
   - applikation="Justiz", aenderungen_von="2024-06-01"`,
-      inputSchema: {
+      inputSchema: z.object({
         applikation: z
           .enum(VALID_HISTORY_APPLICATIONS)
           .describe(
@@ -65,12 +65,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         applikation,
         aenderungen_von,
@@ -105,7 +105,7 @@ Example queries:
         searchHistory,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_history', args),
       );
     },

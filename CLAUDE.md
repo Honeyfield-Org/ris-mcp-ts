@@ -22,16 +22,17 @@ pnpm run bench           # Offline MCP benchmark with fixed latency and request 
 pnpm run check           # typecheck + lint + format:check + test + test:ui
 ```
 
-**Node floor: ≥ 20.19** (`engines` in package.json) — required by vite 7, which
-builds the widget bundles. `gen:ui` runs automatically as a `pre*` hook of
+**Server and build floor: Node 20.19** (`engines` in package.json). Use Node
+22.22.2+ on the 22.x line for `test:ui` and `check`, as jsdom 30 requires a
+newer runtime than the server. `gen:ui` runs automatically as a `pre*` hook of
 `dev`, `dev:http`, `typecheck`, `test`, `test:coverage` and `test:watch`, so the
 generated sources are never stale; you rarely call it by hand.
 
 ## Testing
 
 ```bash
-pnpm test                # Server unit tests (1196 tests, 25 files) — node env
-pnpm run test:ui         # Widget tests under ui/ (452 tests, 10 files) — jsdom env
+pnpm test                # Server unit tests (1217 tests, 26 files) — node env
+pnpm run test:ui         # Widget tests under ui/ (456 tests, 10 files) — jsdom env
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report
 pnpm run test:integration # Integration tests (separate config, requires network)
@@ -130,7 +131,8 @@ Pre-commit hooks (Husky) auto-run `prettier --write` and `eslint --fix` on stage
 src/
 ├── index.ts           # Entry point (stdio transport)
 ├── http.ts            # Entry point (Streamable HTTP transport, Express)
-├── server.ts          # MCP server init, delegates to tools/
+├── server.ts          # Fresh MCP server factory for both transports
+├── library.ts         # SDK v2 registration, per-principal services and host hooks
 ├── client.ts          # HTTP client for RIS API, error classes, URL construction
 ├── types.ts           # Zod schemas + TypeScript types
 ├── facets.ts          # Zod-free vocabulary shared with the widget (see Key Patterns)
@@ -149,7 +151,7 @@ src/
 ├── widgets.ts         # MCP Apps: widget resource + the tools' _meta.ui
 ├── generated/         # gitignored, written by gen:ui — widget HTML as TS constants
 ├── tools/
-│   ├── index.ts       # registerAllTools() barrel file
+│   ├── index.ts       # registerToolsOn() barrel file
 │   ├── bundesrecht.ts
 │   ├── landesrecht.ts
 │   ├── judikatur.ts
@@ -178,6 +180,7 @@ src/
     ├── helpers.test.ts
     ├── history.test.ts
     ├── http.test.ts / http-transport.e2e.test.ts
+    ├── protocols.e2e.test.ts # 2025 and 2026 over loopback HTTP and real stdio
     ├── parser.test.ts
     ├── security.e2e.test.ts
     ├── server.test.ts
@@ -274,7 +277,7 @@ error instead of producing a missing export.
 
 Each tool lives in `src/tools/<name>.ts` and exports a `register<Name>Tool(server)` function. Pattern:
 
-1. The 11 search tools and `ris_dokument` register with `registerAppTool(server, name, { title, description, inputSchema, outputSchema, annotations, _meta }, handler)` from `@modelcontextprotocol/ext-apps/server` — same config object as `server.registerTool()` plus a `_meta` from `src/widgets.ts` that points the tool at its widget: `SEARCH_WIDGET_META` → Trefferliste, `VIEWER_WIDGET_META` → document viewer. `ris_dokument` declares `DocumentOutputShape` rather than the search shape (see below); the wrapper only touches the descriptor. `ris_dokument_abschnitt` uses plain `server.registerTool()` because it sets no `resourceUri` — it feeds the viewer that is already open. `ris_dokumente` also uses plain `registerTool()` for its text and structured list. The deprecated `server.tool(...)` overload is no longer used.
+1. The 11 search tools and `ris_dokument` register with `registerAppTool(server, name, { title, description, inputSchema, outputSchema, annotations, _meta }, handler)` from `@modelcontextprotocol/ext-apps/server` — same config object as `server.registerTool()` plus a `_meta` from `src/widgets.ts` that points the tool at its widget: `SEARCH_WIDGET_META` → Trefferliste, `VIEWER_WIDGET_META` → document viewer. `ris_dokument` declares `DocumentOutputShape` rather than the search shape (see below); the wrapper only touches the descriptor. `ris_dokument_abschnitt` uses plain `server.registerTool()` because it sets no `resourceUri` — it feeds the viewer that is already open. `ris_dokumente` also uses plain `registerTool()` for its text and structured list. Use `z.object(...)` for both schemas and pass `ctx.mcpReq.signal` to the underlying operation.
 2. `title` is a German display name, `description`/`inputSchema` are English. `annotations` is `{ readOnlyHint: true, openWorldHint: true, destructiveHint: false }` on **all 14** tools — `destructiveHint` is spec-redundant once `readOnlyHint` is true, but OpenAI lists it as a required annotation for app submissions; do not drop it as noise.
 3. Search tools declare `SearchResultOutputShape` (types.ts) as `outputSchema`; successful results carry the parsed result — projected to `StructuredDocumentSchema` and fitted into the structured-content budget by `fitStructuredSearchPage()` (structured-search.ts) — plus the `query` echo as `structuredContent` (emitted centrally in `executeSearchTool()`), error results (`isError: true`) carry none. `executeSearchTool()` takes the echo from `buildQueryEcho(toolName, args)` as a required argument, so a new search tool cannot silently ship without pagination support.
 4. For `limit`/`seite`, reuse `LimitSchema`/`SeiteSchema` from `types.ts` instead of raw `z.number()`
@@ -305,7 +308,7 @@ Each tool lives in `src/tools/<name>.ts` and exports a `register<Name>Tool(serve
 - **Timeout**: 30,000ms (30 seconds)
 - **Character limit**: 25,000 characters (formatting.ts `CHARACTER_LIMIT`, exported — it is also the chunk size of `ris_dokument_abschnitt`)
 - **Structured-content budget**: 45,000 characters of serialized `structuredContent` per search page (structured-search.ts `DEFAULT_STRUCTURED_CONTENT_BUDGET`, env `RIS_STRUCTURED_CONTENT_BUDGET`); a page over it is delivered at the next smaller RIS page size whose offset stays exact, never by cutting `documents[]`
-- **Document cache**: 10 entries / 1,000,000 characters / 10 min from the last viewer open per `registerAllTools()` call. Batch entries are evicted first (document-cache.ts).
+- **Document cache**: 10 entries / 1,000,000 characters by default, 40 / 4,000,000 per stateless HTTP network. All HTTP registrations share a 100,000,000-character ceiling. Entries expire 10 minutes after the last viewer open. Batch entries are evicted first (document-cache.ts).
 - **Pagination**: 10/20/50/100 documents per page (mapped via `limitToDokumenteProSeite()` in types.ts)
 - **Allowed document hosts**: `data.bka.gv.at`, `www.ris.bka.gv.at`, `ris.bka.gv.at`, `ogd.ris.bka.gv.at` (SSRF protection in client.ts)
 
@@ -490,12 +493,11 @@ reports a collapsed container (ChatGPT, ~90px) cannot shrink the reading pane to
 two lines.
 
 **Fullscreen is declared per widget and offered only where the host offers it**
-(#80). The declaration travels in the handshake — `BridgeOptions.displayModes`,
-`['inline', 'fullscreen']` for the viewer and unset for the trefferliste, whose
-silence a harness assert pins — because the declaration is what makes a host
-render its fullscreen affordance at all, so declaring a mode a widget has no
-layout for advertises a control that leads nowhere. Neither widget declares
-`pip`. The viewer's own „Vollbild“ button sits in the header meta row, rendered
+(#80). The viewer declares `['inline', 'fullscreen']` in the resource's
+`_meta.ui.availableDisplayModes` on both list and read. It also sends the
+same modes in the handshake via `BridgeOptions.displayModes` for older hosts.
+The Trefferliste omits both declarations. Neither widget declares `pip`.
+The viewer's own „Vollbild“ button sits in the header meta row, rendered
 only while
 `hostContext.availableDisplayModes` lists `fullscreen` *and* the widget is not
 already in it: a host in fullscreen draws its own way back out, and a control of
@@ -539,7 +541,7 @@ always through `textContent`. Section anchors come from the server's
 `outline[].offset`; the widget carries no §-regex, because in court decisions
 every §-line is a citation of a *foreign* law.
 
-**The `resources` capability is now part of the initialize handshake.** The
+**Both `initialize` and `server/discover` report the `resources` capability.** The
 first registered resource switches it on for every client, including those that
 will never render anything. Accepted deliberately: non-UI clients ignore the
 capability and the text path of all 14 tools is unchanged.
@@ -606,14 +608,14 @@ editable**: a new tunnel URL means deleting the connector and adding it again.
 ## CI/CD
 
 GitHub Actions runs on push/PR to main:
-- **CI**: Matrix test (Node 20, 22) → `pnpm run check` + coverage
+- **CI** runs static checks, server coverage and builds on Node 20 and 22, plus widget tests on Node 22.
 - **Release**: Tag push (`v*`) → check + build + GitHub Release + npm publish (Trusted Publishing/OIDC, no NPM_TOKEN) + MCP Registry publish (GitHub OIDC, `io.github.Honeyfield-Org/ris`)
 - **CodeQL**: Weekly security scanning
 
 ### Release Flow
 
 ```
-feature branch → PR → merge to main → git tag v1.x.x → push tag
+feature branch → PR → merge to main → git tag vX.Y.Z → push tag
   → GitHub Release + npm publish (OIDC) + MCP Registry publish (OIDC) + Docker build → ECR → gateway deploy
 ```
 
@@ -624,7 +626,9 @@ Direct pushes to main are blocked — version-bump commits go through a PR as we
 - **Automatic**: every `v*` tag builds the Docker image, pushes it to a
   private ECR registry (`:x.y.z` + `:latest`) and switches the production
   container (`.github/workflows/deploy.yml`, called from release.yml). A
-  verify step fails the run if the live `initialize` version does not match.
+  verify step checks the live `initialize` version and, for v2 and later,
+  `server/discover` and a named `tools/call`. Empty arguments exercise
+  `Mcp-Name` forwarding and tool validation without contacting RIS.
 - **Rollback**: run the "Deploy Gateway" workflow manually (workflow_dispatch)
   with any existing ECR tag (e.g. `1.2.3`) — no rebuild, just a switch.
 - Deploy targets (registry, host) are configured as GitHub repo **Variables**
@@ -635,20 +639,21 @@ Direct pushes to main are blocked — version-bump commits go through a PR as we
 
 | Property | Value |
 |----------|-------|
-| **Transport** | Streamable HTTP (MCP Spec v2025-03-26) |
+| **Transport** | Streamable HTTP (MCP 2026-07-28 and legacy initialize) |
 | **Container routes** | `POST /mcp` (MCP), `GET /health` (health check), port 3000 |
 | **Public endpoint** | Behind a reverse-proxy gateway; URL intentionally not documented here (public repo) |
 
 ### Architecture: Two Transports
 
-- **stdio** (`src/index.ts`): Singleton McpServer, used by local MCP clients (Claude Desktop local, Claude Code)
-- **HTTP** (`src/http.ts`): Per-session McpServer instances, Express + StreamableHTTPServerTransport. Session map stores active transports, cleanup via `transport.onclose`. Independent limits of 60 incoming MCP requests per minute and 60 outbound RIS fetches per rolling 60 seconds per session.
+- **stdio** uses `serveStdio` and `createServer`. Each connection selects its protocol at startup. A discovery probe can use a separate server.
+- **HTTP** uses Express and `isLegacyRequest` on the parsed body. Legacy clients get a `NodeStreamableHTTPServerTransport` and a server per session. One `createMcpHandler` with `legacy: 'reject'` and one `toNodeHandler` serve all 2026-07-28 requests. The factory gets the network key through `AsyncLocalStorage` after protocol validation and creates a fresh server. Eviction retires only a registration. Shutdown closes the handler.
+- **Library** consumers use SDK v2's `McpServer`. `registerRisTools` registers once. For stateless hosting, call `createRisToolRegistration` once per principal and reuse the returned callback across fresh servers.
 
 ### Key Decisions
 
-- `express.json()` parses body → must pass `req.body` as 3rd arg to `transport.handleRequest()`
-- `sessionIdGenerator: () => crypto.randomUUID()` for stateful sessions
-- `sessions.set()` called AFTER `handleRequest()` (SDK generates sessionId during initialize)
+- Pass the Express-parsed `req.body` to both SDK adapters. Let the SDK route malformed protocol claims to the modern validator. `InMemoryTransport` covers only the older protocol, so keep both real transports in `protocols.e2e.test.ts`.
+- Legacy sessions use `crypto.randomUUID()`, are stored after `handleRequest()` returns an ID, and are removed by `transport.onclose`. Modern HTTP groups registrations by the same IP/subnet key as the inbound rate limiter. Each map holds up to 100 entries with a 30-minute idle timeout. `/health` counts legacy sessions only.
+- Legacy HTTP sessions allow 60 RIS fetches per rolling 60 seconds and 60 inbound MCP requests per minute. Anonymous stateless networks allow 240 each. The rolling network window survives eviction. The shared public cache uses exact document inputs. If both URL and number were supplied, `via_url` tells the widget to send both again. A number lookup alone also returns a source URL, which must stay out of subsequent calls. Viewer snapshot v2 preserves both inputs. A v1 snapshot for the same number can recover its missing URL from the widget’s mounting call.
 - Origin validation middleware on `/mcp`: requests without an Origin header pass (non-browser MCP clients); a present Origin must be in the `ALLOWED_ORIGINS` env var (comma-separated, exact match) or the request gets 403. Unset = no browser origin allowed (server-to-server default). Configured in the compose file on the host, not in this repo.
 - Dockerfile uses `HUSKY=0` env + `--frozen-lockfile` for production pnpm install
 

@@ -59,7 +59,8 @@ const PREFETCH_ANNOUNCEMENT_DELAY_MS = 1000;
 const ANCHOR_DEBOUNCE_MS = 500;
 
 /** This widget's own snapshot slot; the Trefferliste keeps a separate one. */
-const snapshots = createSnapshotStore('risViewer', 1);
+const snapshots = createSnapshotStore('risViewer', 2);
+const legacySnapshots = createSnapshotStore('risViewer', 1);
 
 function byId(id: string): HTMLElement {
   const node = document.getElementById(id);
@@ -880,12 +881,7 @@ function restoreFrom(snapshot: ViewerSnapshot): void {
 
 /** Whether a stored snapshot describes the document the mounting call named. */
 function sameDocument(snapshot: ViewerSnapshot, key: DocumentKey): boolean {
-  if (snapshot.dokumentnummer && key.dokumentnummer) {
-    return snapshot.dokumentnummer === key.dokumentnummer;
-  }
-  if (snapshot.url && key.url) return snapshot.url === key.url;
-
-  return false;
+  return snapshot.dokumentnummer === key.dokumentnummer && snapshot.url === key.url;
 }
 
 /**
@@ -903,7 +899,8 @@ function advanceLadder(): void {
     if (args) takeMountInput(args);
   }
 
-  const snapshot = parseSnapshot(snapshots.restore());
+  const current = parseSnapshot(snapshots.restore());
+  const snapshot = current ?? parseSnapshot(legacySnapshots.restore());
 
   if (mountKey) {
     // The two rungs are not exclusive, and the host that stores snapshots is
@@ -914,6 +911,21 @@ function advanceLadder(): void {
     // new document from its first section.
     if (snapshot && sameDocument(snapshot, mountKey)) {
       restoreFrom(snapshot);
+      return;
+    }
+
+    // v1 stored only the number when this widget was opened with both inputs.
+    // Keep its anchor but always page with the full key supplied by the host.
+    // For v2 an absent URL explicitly means a number-only lookup.
+    if (
+      !current &&
+      snapshot &&
+      snapshot.url === undefined &&
+      mountKey.url &&
+      mountKey.dokumentnummer &&
+      snapshot.dokumentnummer === mountKey.dokumentnummer
+    ) {
+      restoreFrom({ ...snapshot, url: mountKey.url });
       return;
     }
 

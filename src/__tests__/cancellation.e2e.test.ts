@@ -2,17 +2,17 @@
  * E2E tests for request cancellation over the MCP protocol.
  *
  * An MCP client that abandons a call sends `notifications/cancelled`; the SDK
- * aborts the handler's `extra.signal`. These tests drive that path end to end
+ * aborts the handler's `ctx.mcpReq.signal`. These tests drive that path end to end
  * over a real transport and assert the abort reaches the outbound RIS fetch —
  * without it the upstream request runs on to completion or its 30s timeout.
  */
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 
-import { server } from '../server.js';
+import { createServer } from '../server.js';
 
+const server = createServer();
 let client: Client;
 
 beforeAll(async () => {
@@ -91,9 +91,7 @@ describe('cancellation of a tool call', () => {
     const mockFetch = stubHangingFetch();
     const controller = new AbortController();
 
-    const call = client.callTool({ name, arguments: args }, undefined, {
-      signal: controller.signal,
-    });
+    const call = client.callTool({ name, arguments: args }, { signal: controller.signal });
     await vi.waitFor(() => expect(mockFetch).toHaveBeenCalled());
 
     const upstream = fetchSignal(mockFetch);
@@ -110,7 +108,6 @@ describe('cancellation of a tool call', () => {
 
     const call = client.callTool(
       { name: 'ris_bundesrecht', arguments: { suchworte: 'x' } },
-      undefined,
       {
         signal: controller.signal,
         timeout: 200,
@@ -136,7 +133,6 @@ describe('cancellation of ris_dokument', () => {
 
     const call = client.callTool(
       { name: 'ris_dokument', arguments: { dokumentnummer: 'NOR40052761' } },
-      undefined,
       { signal: controller.signal },
     );
     await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));

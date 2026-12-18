@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchBezirke } from '../client.js';
@@ -40,7 +40,7 @@ Note: Only certain states publish here: Niederösterreich, Oberösterreich, Tiro
 Example queries:
   - bundesland="Niederösterreich", suchworte="Bauordnung"
   - bezirksverwaltungsbehoerde="Bezirkshauptmannschaft Innsbruck"`,
-      inputSchema: {
+      inputSchema: z.object({
         suchworte: z.string().max(1000).optional().describe('Full-text search terms'),
         titel: z.string().max(500).optional().describe('Search in titles'),
         bundesland: BundeslandSchema.optional().describe(
@@ -65,12 +65,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         suchworte,
         titel,
@@ -119,7 +119,7 @@ Example queries:
         searchBezirke,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_bezirke', args),
       );
     },

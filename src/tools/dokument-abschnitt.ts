@@ -7,7 +7,7 @@
  * text `ris_dokument` produced.
  */
 
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import type { DocumentService } from '../document-service.js';
@@ -25,7 +25,7 @@ export function registerDokumentAbschnittTool(server: McpServer, documents: Docu
         'Return one section of a document already open in the RIS document viewer. ' +
         'Intended for the viewer widget, not for direct use — for the full text of a ' +
         'document use `ris_dokument`.',
-      inputSchema: {
+      inputSchema: z.object({
         dokumentnummer: z
           .string()
           .optional()
@@ -46,18 +46,18 @@ export function registerDokumentAbschnittTool(server: McpServer, documents: Docu
           .describe(
             'Character offset into the document text; 0 returns the first section and the outline',
           ),
-      },
-      outputSchema: DocumentChunkOutputShape,
+      }),
+      outputSchema: z.object(DocumentChunkOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: DOCUMENT_CHUNK_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const { dokumentnummer, url: inputUrl, offset } = args;
 
       try {
         const loaded = await documents.load(
           { dokumentnummer, url: inputUrl, responseFormat: 'markdown' },
-          extra.signal,
+          ctx.mcpReq.signal,
           'section',
         );
         if (!loaded.success)
@@ -84,7 +84,7 @@ export function registerDokumentAbschnittTool(server: McpServer, documents: Docu
       } catch (e) {
         // A cancelled call has no reader left for a German error message; let the
         // abort propagate so the SDK drops the request.
-        if (extra.signal.aborted) {
+        if (ctx.mcpReq.signal.aborted) {
           throw e;
         }
         return createRisErrorResponse(e);

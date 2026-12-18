@@ -12,17 +12,17 @@
  * both of those places and assert it is absent from the tools.
  */
 
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
-import { server } from '../server.js';
+import { createServer } from '../server.js';
 
 // =============================================================================
 // Setup: MCP Client connected to server via InMemoryTransport
 // =============================================================================
 
+const server = createServer();
 let client: Client;
 let clientTransport: InMemoryTransport;
 let serverTransport: InMemoryTransport;
@@ -89,6 +89,7 @@ const EXPECTED_CSP_CHATGPT = {
 /** `_meta.ui` as it arrives over the wire, before narrowing. */
 interface WireUiMeta {
   resourceUri?: string;
+  availableDisplayModes?: string[];
   csp?: unknown;
   domain?: unknown;
 }
@@ -106,6 +107,14 @@ function uiMeta(carrier: WireMetaCarrier | undefined): WireUiMeta | undefined {
 // =============================================================================
 
 describe.each(WIDGET_URIS)('widget resource: %s', (_name, uri) => {
+  it('advertises fullscreen only for the viewer, on both list and read', async () => {
+    const { resources } = await client.listResources();
+    const { contents } = await client.readResource({ uri });
+    const expected = uri === VIEWER_URI ? ['inline', 'fullscreen'] : undefined;
+    expect(uiMeta(resources.find((r) => r.uri === uri))?.availableDisplayModes).toEqual(expected);
+    expect(uiMeta(contents[0] as WireMetaCarrier)?.availableDisplayModes).toEqual(expected);
+  });
+
   it('should list the widget', async () => {
     const { resources } = await client.listResources();
 

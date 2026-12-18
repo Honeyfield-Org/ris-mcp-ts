@@ -4,7 +4,7 @@ Thank you for your interest in contributing to the RIS MCP Server! This guide wi
 
 ## Prerequisites
 
-- [Node.js](https://nodejs.org/) >= 20.19.0
+- [Node.js](https://nodejs.org/) 22.22.2+ on the 22.x line to match the widget tests in CI. The server and build still support Node 20.19.0.
 - [pnpm](https://pnpm.io/)
 
 ## Getting Started
@@ -36,7 +36,7 @@ Thank you for your interest in contributing to the RIS MCP Server! This guide wi
 
 ## Architecture Overview
 
-The server is built on the [Model Context Protocol SDK](https://modelcontextprotocol.io/) and communicates via **stdio transport** — it reads JSON-RPC messages from stdin and writes responses to stdout.
+The server uses the [Model Context Protocol TypeScript SDK v2](https://ts.sdk.modelcontextprotocol.io/v2/) over stdio and Streamable HTTP. Both transports support 2026-07-28 and the legacy initialization handshake.
 
 ```
 src/
@@ -49,7 +49,7 @@ src/
 ├── helpers.ts      # Shared helpers for tool handlers (param building, error formatting)
 ├── constants.ts    # Static mappings, enum values, config
 └── tools/          # One file per tool — each exports a register function
-    ├── index.ts    # registerAllTools() barrel
+    ├── index.ts    # registerToolsOn() barrel
     ├── bundesrecht.ts
     ├── judikatur.ts
     └── ...
@@ -161,59 +161,18 @@ The most common contribution is adding a new RIS tool. Each tool lives in its ow
 
 ### 1. Create the tool file
 
-Create `src/tools/<name>.ts` with this structure:
-
-```typescript
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { z } from 'zod';
-import { searchRIS } from '../client.js';
-import {
-  buildBaseParams,
-  addOptionalParams,
-  executeSearchTool,
-  hasAnyParam,
-  createValidationErrorResponse,
-} from '../helpers.js';
-
-export function register<Name>Tool(server: McpServer): void {
-  server.tool(
-    'ris_<name>',
-    'German description of the tool',
-    {
-      // Zod schema for parameters
-      suchworte: z.string().optional().describe('Volltextsuche'),
-      titel: z.string().optional().describe('Suche im Titel'),
-      // ... more params
-    },
-    async (params) => {
-      // 1. Validate that at least one search param is provided
-      if (!hasAnyParam(params, ['suchworte', 'titel'])) {
-        return createValidationErrorResponse(['suchworte', 'titel']);
-      }
-
-      // 2. Build API request params
-      const apiParams = buildBaseParams('ApplikationName', params);
-      addOptionalParams(apiParams, params, ['suchworte', 'titel']);
-
-      // 3. Execute search with standard error handling
-      return executeSearchTool(apiParams, params.response_format);
-    },
-  );
-}
-```
+Use [the ordinance search](src/tools/verordnungen.ts) as a complete example.
+Import `McpServer` from `@modelcontextprotocol/server` and use `registerAppTool`
+from `@modelcontextprotocol/ext-apps/server` for tools with a widget. Other
+tools use `server.registerTool`. Wrap the input and output shapes with
+`z.object(...)`. Pass `ctx.mcpReq.signal` through to each RIS operation.
+Use a German display title, English descriptions and German error messages.
 
 ### 2. Register in the barrel file
 
-Add your tool to `src/tools/index.ts`:
-
-```typescript
-import { register<Name>Tool } from './<name>.js';
-
-export function registerAllTools(server: McpServer): void {
-  // ... existing tools
-  register<Name>Tool(server);
-}
-```
+Add the registration to `registerToolsOn` in `src/tools/index.ts` and the tool
+name to `RIS_TOOL_NAMES` in `src/library.ts`. Reuse the supplied document
+service so concurrency and viewer state survive across stateless requests.
 
 ### 3. Write tests
 
@@ -278,7 +237,7 @@ Releases are automated via GitHub Actions with [OIDC trusted publishing](https:/
    git push origin vx.y.z
    ```
 
-The tag triggers the release workflow: `pnpm run check` and build, a GitHub Release with notes grouped by commit type, npm publish with provenance, the MCP Registry publish (below), the Docker image to ECR and the gateway deploy — which fails the run if the live `initialize` version does not match the tag. Roll back a deploy by running the "Deploy Gateway" workflow by hand with an existing image tag.
+The tag triggers the release workflow: `pnpm run check` and build, a GitHub Release with notes grouped by commit type, npm publish with provenance, the MCP Registry publish (below), the Docker image to ECR and the gateway deploy — which verifies the live `initialize` version. For version 2 and later, it also checks `server/discover` and sends a `tools/call` with `Mcp-Name: ris_dokument`. The expected validation error confirms that the named call reached the tool without contacting RIS. Roll back a deploy by running the "Deploy Gateway" workflow by hand with an existing image tag.
 
 ### MCP Registry
 
