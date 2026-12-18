@@ -111,20 +111,30 @@ jobs:
             # anchors) only need a responsive server.
             if [[ "$IMAGE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               [ "$LIVE" = "$IMAGE_TAG" ] || continue
-              # v1 rollback images only know initialize. On v2 also check
-              # that the proxy forwards the discovery headers and envelope.
-              if [[ "$IMAGE_TAG" == 2.* ]]; then
-                DISCOVERY=$(curl -fsS -m 15 -X POST "$MCP_URL" \
-                  -H 'Content-Type: application/json' \
-                  -H 'Accept: application/json, text/event-stream' \
-                  -H 'MCP-Protocol-Version: 2026-07-28' \
+              # v1 rollback images only know initialize.
+              if (( ${IMAGE_TAG%%.*} >= 2 )); then
+                MODERN=(-fsS -m 15 -X POST "$MCP_URL"
+                  -H 'Content-Type: application/json'
+                  -H 'Accept: application/json, text/event-stream'
+                  -H 'MCP-Protocol-Version: 2026-07-28')
+                DISCOVERY=$(curl "${MODERN[@]}" \
                   -H 'Mcp-Method: server/discover' \
-                  -d '{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"ci-verify","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}' || true)
+                  -d '{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"ci-verify","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}') || continue
                 [ -n "$DISCOVERY" ] || continue
                 jq -e --arg version "$IMAGE_TAG" '
                   .result._meta["io.modelcontextprotocol/serverInfo"].version == $version and
                   (.result.supportedVersions | index("2026-07-28") != null)
                 ' <<< "$DISCOVERY" >/dev/null || continue
+                # Only a named call exercises Mcp-Name forwarding. Empty arguments
+                # must reach tool validation without dispatching a request to RIS.
+                PROBE=$(curl "${MODERN[@]}" \
+                  -H 'Mcp-Method: tools/call' -H 'Mcp-Name: ris_dokument' \
+                  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ris_dokument","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"ci-verify","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}') || continue
+                [ -n "$PROBE" ] || continue
+                jq -e '
+                  .id == 3 and .result.isError == true and
+                  .result._meta["io.github.honeyfield-org/ris-error"] == "validation"
+                ' <<< "$PROBE" >/dev/null || continue
               fi
               exit 0
             else

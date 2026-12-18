@@ -36,9 +36,9 @@ export class RISAPIError extends Error {
 
 /** Local HTTP fetch budget exhausted. No fallback or retry can help. */
 export class SessionRateLimitError extends RISAPIError {
-  constructor() {
+  constructor(limit = 60) {
     super(
-      'Das Limit von 60 RIS-Abrufen in 60 Sekunden ist erreicht. Bitte später erneut versuchen.',
+      `Das Limit von ${limit} RIS-Abrufen in 60 Sekunden ist erreicht. Bitte später erneut versuchen.`,
       429,
     );
     this.name = 'SessionRateLimitError';

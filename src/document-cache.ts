@@ -41,6 +41,8 @@ export interface DocumentCache {
 export interface DocumentCacheOptions {
   maxEntries?: number;
   maxChars?: number;
+  /** Optional process-wide ceiling across otherwise isolated caches. */
+  budget?: DocumentCacheBudget;
   ttlMs?: number;
   /** Injectable clock; tests drive TTL expiry without timers. */
   now?: () => number;
@@ -50,6 +52,37 @@ interface CacheEntry {
   value: CachedDocument;
   storedAt: number;
   batch: boolean;
+}
+
+/** Global LRU for HTTP document text. Only the owning cache knows its keys and aliases. */
+export class DocumentCacheBudget {
+  private readonly batches = new Map<CacheEntry, () => void>();
+  private readonly viewers = new Map<CacheEntry, () => void>();
+  private chars = 0;
+
+  constructor(private readonly maxChars: number) {}
+
+  remove(entry: CacheEntry): void {
+    const queue = entry.batch ? this.batches : this.viewers;
+    if (queue.delete(entry)) this.chars -= entry.value.text.length;
+  }
+
+  track(entry: CacheEntry, evict: () => void): void {
+    this.remove(entry);
+    if (entry.value.text.length > this.maxChars) {
+      evict();
+      return;
+    }
+    const queue = entry.batch ? this.batches : this.viewers;
+    queue.set(entry, evict);
+    this.chars += entry.value.text.length;
+    while (this.chars > this.maxChars) {
+      // The newest batch entry is itself a candidate before any viewer.
+      const oldest = this.batches.values().next().value ?? this.viewers.values().next().value;
+      if (!oldest) break;
+      oldest(); // drop() also releases the budget and aliases
+    }
+  }
 }
 
 const DEFAULT_MAX_ENTRIES = 10;
@@ -65,11 +98,15 @@ const DEFAULT_TTL_MS = 600_000;
  * was opened with — a single key would miss on exactly that crossing and turn
  * every chunk into a fetch, which looks correct and is merely slow.
  */
-export function createDocumentCache(options: DocumentCacheOptions = {}): DocumentCache {
+export function createDocumentCache(
+  options: DocumentCacheOptions = {},
+): DocumentCache & { dispose(): void } {
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
   const now = options.now ?? Date.now;
+  const budget = options.budget;
+  let disposed = false;
 
   /** Insertion order doubles as LRU order: oldest first. */
   const entries = new Map<string, CacheEntry>();
@@ -83,6 +120,7 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
       return;
     }
     entries.delete(key);
+    budget?.remove(entry);
     chars -= entry.value.text.length;
     for (const [alias, primary] of aliases) {
       if (primary === key) {
@@ -97,6 +135,8 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
     alias: string | undefined,
     batch: boolean,
   ): void {
+    // An in-flight HTTP call may finish after its registration was retired.
+    if (disposed) return;
     const hasAlias = alias !== undefined && alias !== key;
 
     const storedAt = now();
@@ -141,7 +181,8 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
       return;
     }
 
-    entries.set(key, { value, storedAt, batch });
+    const stored = { value, storedAt, batch };
+    entries.set(key, stored);
     chars += value.text.length;
 
     if (hasAlias) {
@@ -156,6 +197,7 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
       }
       drop(oldest);
     }
+    if (entries.has(key)) budget?.track(stored, () => drop(key));
   }
 
   return {
@@ -183,6 +225,7 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
       // Re-insert to move the entry to the young end of the map.
       entries.delete(primary);
       entries.set(primary, entry);
+      budget?.track(entry, () => drop(primary));
       return entry.value;
     },
 
@@ -196,6 +239,11 @@ export function createDocumentCache(options: DocumentCacheOptions = {}): Documen
 
     delete(key: string): void {
       drop(aliases.get(key) ?? key);
+    },
+
+    dispose(): void {
+      disposed = true;
+      for (const key of entries.keys()) drop(key);
     },
 
     get size(): number {

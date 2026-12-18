@@ -4,7 +4,7 @@ Thank you for your interest in contributing to the RIS MCP Server! This guide wi
 
 ## Prerequisites
 
-- [Node.js](https://nodejs.org/) >= 20.19.0
+- [Node.js](https://nodejs.org/) 22.22.2+ on the 22.x line to match the widget tests in CI. The server and build still support Node 20.19.0.
 - [pnpm](https://pnpm.io/)
 
 ## Getting Started
@@ -237,7 +237,7 @@ Releases are automated via GitHub Actions with [OIDC trusted publishing](https:/
    git push origin vx.y.z
    ```
 
-The tag triggers the release workflow: `pnpm run check` and build, a GitHub Release with notes grouped by commit type, npm publish with provenance, the MCP Registry publish (below), the Docker image to ECR and the gateway deploy — which verifies the live `initialize` version. For v2 tags, it also verifies `server/discover` through the proxy. Roll back a deploy by running the "Deploy Gateway" workflow by hand with an existing image tag.
+The tag triggers the release workflow: `pnpm run check` and build, a GitHub Release with notes grouped by commit type, npm publish with provenance, the MCP Registry publish (below), the Docker image to ECR and the gateway deploy — which verifies the live `initialize` version. For version 2 and later, it also checks `server/discover` and sends a `tools/call` with `Mcp-Name: ris_dokument`. The expected validation error confirms that the named call reached the tool without contacting RIS. Roll back a deploy by running the "Deploy Gateway" workflow by hand with an existing image tag.
 
 ### MCP Registry
 

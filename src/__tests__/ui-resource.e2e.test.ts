@@ -89,6 +89,7 @@ const EXPECTED_CSP_CHATGPT = {
 /** `_meta.ui` as it arrives over the wire, before narrowing. */
 interface WireUiMeta {
   resourceUri?: string;
+  availableDisplayModes?: string[];
   csp?: unknown;
   domain?: unknown;
 }
@@ -106,6 +107,14 @@ function uiMeta(carrier: WireMetaCarrier | undefined): WireUiMeta | undefined {
 // =============================================================================
 
 describe.each(WIDGET_URIS)('widget resource: %s', (_name, uri) => {
+  it('advertises fullscreen only for the viewer, on both list and read', async () => {
+    const { resources } = await client.listResources();
+    const { contents } = await client.readResource({ uri });
+    const expected = uri === VIEWER_URI ? ['inline', 'fullscreen'] : undefined;
+    expect(uiMeta(resources.find((r) => r.uri === uri))?.availableDisplayModes).toEqual(expected);
+    expect(uiMeta(contents[0] as WireMetaCarrier)?.availableDisplayModes).toEqual(expected);
+  });
+
   it('should list the widget', async () => {
     const { resources } = await client.listResources();
 

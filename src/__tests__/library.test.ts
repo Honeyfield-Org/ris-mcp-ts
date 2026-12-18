@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs';
 
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
-import { McpServer } from '@modelcontextprotocol/server';
+import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -17,6 +17,9 @@ import {
   RIS_ERROR_META_KEY,
   RIS_TOOL_NAMES,
   UNCOUNTED_TOOLS,
+  createDocumentCache,
+  createRisStats,
+  createRisToolRegistration,
   registerRisTools,
   type RisToolOptions,
 } from '../library.js';
@@ -46,6 +49,83 @@ const SEARCH = { name: 'ris_judikatur', arguments: { suchworte: 'Gewährleistung
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+it('reuses a registration across HTTP servers while passing each request context to the wrapper', async () => {
+  const stats = createRisStats();
+  const documentCache = createDocumentCache();
+  const fetch = vi.fn<Fetch>(async () => new Response('<p>Text</p>'));
+  const contexts: { name: string; clientId?: string; signal: AbortSignal }[] = [];
+  const register = createRisToolRegistration({
+    fetch,
+    stats,
+    documentCache,
+    viewerKeys: 'exact',
+    wrapHandler: (name, handler) => async (args, ctx) => {
+      contexts.push({ name, clientId: ctx.http?.authInfo?.clientId, signal: ctx.mcpReq.signal });
+      return handler(args, ctx);
+    },
+  });
+  const factory = vi.fn(() => {
+    const server = new McpServer({ name: 'host', version: '1' });
+    register(server);
+    return server;
+  });
+  const http = createMcpHandler(factory, { legacy: 'reject' });
+  const version = '2026-07-28';
+  const number = { dokumentnummer: 'NOR12019037' };
+  const mixed = { ...number, url: 'https://www.ris.bka.gv.at/Dokumente/other.html' };
+  async function call(id: number, name: string, args: Record<string, string>): Promise<void> {
+    const clientId = 'client-' + id;
+    const request = new Request('http://localhost/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'Mcp-Method': 'tools/call',
+        'Mcp-Name': name,
+        'MCP-Protocol-Version': version,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: {
+          name,
+          arguments: args,
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': version,
+            'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+        },
+      }),
+    });
+    const response = await http.fetch(request, {
+      authInfo: { token: 'test', clientId, scopes: [] },
+    });
+    expect(await response.json()).toMatchObject({
+      id,
+      result: { structuredContent: { text: expect.stringContaining('Text') } },
+    });
+  }
+  try {
+    await call(1, 'ris_dokument', mixed);
+    await call(2, 'ris_dokument_abschnitt', mixed);
+    await call(3, 'ris_dokument_abschnitt', number);
+    expect(factory).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(documentCache.size).toBe(2);
+    expect(stats).toMatchObject({ upstreamRequests: 2, documentHits: 1, documentMisses: 2 });
+    expect(contexts).toEqual([
+      { name: 'ris_dokument', clientId: 'client-1', signal: expect.any(AbortSignal) },
+      { name: 'ris_dokument_abschnitt', clientId: 'client-2', signal: expect.any(AbortSignal) },
+      { name: 'ris_dokument_abschnitt', clientId: 'client-3', signal: expect.any(AbortSignal) },
+    ]);
+    expect(new Set(contexts.map((ctx) => ctx.signal)).size).toBe(3);
+  } finally {
+    await http.close();
+  }
 });
 
 describe('registerRisTools', () => {

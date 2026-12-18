@@ -22,16 +22,17 @@ pnpm run bench           # Offline MCP benchmark with fixed latency and request 
 pnpm run check           # typecheck + lint + format:check + test + test:ui
 ```
 
-**Node floor: ≥ 20.19** (`engines` in package.json) — required by vite 7, which
-builds the widget bundles. `gen:ui` runs automatically as a `pre*` hook of
+**Server and build floor: Node 20.19** (`engines` in package.json). Use Node
+22.22.2+ on the 22.x line for `test:ui` and `check`, as jsdom 30 requires a
+newer runtime than the server. `gen:ui` runs automatically as a `pre*` hook of
 `dev`, `dev:http`, `typecheck`, `test`, `test:coverage` and `test:watch`, so the
 generated sources are never stale; you rarely call it by hand.
 
 ## Testing
 
 ```bash
-pnpm test                # Server unit tests (1206 tests, 26 files) — node env
-pnpm run test:ui         # Widget tests under ui/ (454 tests, 10 files) — jsdom env
+pnpm test                # Server unit tests (1217 tests, 26 files) — node env
+pnpm run test:ui         # Widget tests under ui/ (456 tests, 10 files) — jsdom env
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report
 pnpm run test:integration # Integration tests (separate config, requires network)
@@ -307,7 +308,7 @@ Each tool lives in `src/tools/<name>.ts` and exports a `register<Name>Tool(serve
 - **Timeout**: 30,000ms (30 seconds)
 - **Character limit**: 25,000 characters (formatting.ts `CHARACTER_LIMIT`, exported — it is also the chunk size of `ris_dokument_abschnitt`)
 - **Structured-content budget**: 45,000 characters of serialized `structuredContent` per search page (structured-search.ts `DEFAULT_STRUCTURED_CONTENT_BUDGET`, env `RIS_STRUCTURED_CONTENT_BUDGET`); a page over it is delivered at the next smaller RIS page size whose offset stays exact, never by cutting `documents[]`
-- **Document cache**: 10 entries / 1,000,000 characters / 10 min from the last viewer open per tool registration. Batch entries are evicted first (document-cache.ts).
+- **Document cache**: 10 entries / 1,000,000 characters by default, 40 / 4,000,000 per stateless HTTP network. All HTTP registrations share a 100,000,000-character ceiling. Entries expire 10 minutes after the last viewer open. Batch entries are evicted first (document-cache.ts).
 - **Pagination**: 10/20/50/100 documents per page (mapped via `limitToDokumenteProSeite()` in types.ts)
 - **Allowed document hosts**: `data.bka.gv.at`, `www.ris.bka.gv.at`, `ris.bka.gv.at`, `ogd.ris.bka.gv.at` (SSRF protection in client.ts)
 
@@ -492,12 +493,11 @@ reports a collapsed container (ChatGPT, ~90px) cannot shrink the reading pane to
 two lines.
 
 **Fullscreen is declared per widget and offered only where the host offers it**
-(#80). The declaration travels in the handshake — `BridgeOptions.displayModes`,
-`['inline', 'fullscreen']` for the viewer and unset for the trefferliste, whose
-silence a harness assert pins — because the declaration is what makes a host
-render its fullscreen affordance at all, so declaring a mode a widget has no
-layout for advertises a control that leads nowhere. Neither widget declares
-`pip`. The viewer's own „Vollbild“ button sits in the header meta row, rendered
+(#80). The viewer declares `['inline', 'fullscreen']` in the resource's
+`_meta.ui.availableDisplayModes` on both list and read. It also sends the
+same modes in the handshake via `BridgeOptions.displayModes` for older hosts.
+The Trefferliste omits both declarations. Neither widget declares `pip`.
+The viewer's own „Vollbild“ button sits in the header meta row, rendered
 only while
 `hostContext.availableDisplayModes` lists `fullscreen` *and* the widget is not
 already in it: a host in fullscreen draws its own way back out, and a control of
@@ -608,7 +608,7 @@ editable**: a new tunnel URL means deleting the connector and adding it again.
 ## CI/CD
 
 GitHub Actions runs on push/PR to main:
-- **CI**: Matrix test (Node 20, 22) → `pnpm run check` + coverage
+- **CI** runs static checks, server coverage and builds on Node 20 and 22, plus widget tests on Node 22.
 - **Release**: Tag push (`v*`) → check + build + GitHub Release + npm publish (Trusted Publishing/OIDC, no NPM_TOKEN) + MCP Registry publish (GitHub OIDC, `io.github.Honeyfield-Org/ris`)
 - **CodeQL**: Weekly security scanning
 
@@ -626,8 +626,9 @@ Direct pushes to main are blocked — version-bump commits go through a PR as we
 - **Automatic**: every `v*` tag builds the Docker image, pushes it to a
   private ECR registry (`:x.y.z` + `:latest`) and switches the production
   container (`.github/workflows/deploy.yml`, called from release.yml). A
-  verify step checks the live `initialize` version and, for v2 tags, the
-  `server/discover` version and 2026-07-28 support.
+  verify step checks the live `initialize` version and, for v2 and later,
+  `server/discover` and a named `tools/call`. Empty arguments exercise
+  `Mcp-Name` forwarding and tool validation without contacting RIS.
 - **Rollback**: run the "Deploy Gateway" workflow manually (workflow_dispatch)
   with any existing ECR tag (e.g. `1.2.3`) — no rebuild, just a switch.
 - Deploy targets (registry, host) are configured as GitHub repo **Variables**
@@ -645,14 +646,14 @@ Direct pushes to main are blocked — version-bump commits go through a PR as we
 ### Architecture: Two Transports
 
 - **stdio** uses `serveStdio` and `createServer`. Each connection selects its protocol at startup. A discovery probe can use a separate server.
-- **HTTP** uses Express and `isLegacyRequest` on the parsed body. Legacy clients get a `NodeStreamableHTTPServerTransport` and a server per session. The 2026-07-28 protocol uses `createMcpHandler` with `legacy: 'reject'` and `toNodeHandler`, with a fresh server for each request.
+- **HTTP** uses Express and `isLegacyRequest` on the parsed body. Legacy clients get a `NodeStreamableHTTPServerTransport` and a server per session. One `createMcpHandler` with `legacy: 'reject'` and one `toNodeHandler` serve all 2026-07-28 requests. The factory gets the network key through `AsyncLocalStorage` after protocol validation and creates a fresh server. Eviction retires only a registration. Shutdown closes the handler.
 - **Library** consumers use SDK v2's `McpServer`. `registerRisTools` registers once. For stateless hosting, call `createRisToolRegistration` once per principal and reuse the returned callback across fresh servers.
 
 ### Key Decisions
 
 - Pass the Express-parsed `req.body` to both SDK adapters. Let the SDK route malformed protocol claims to the modern validator. `InMemoryTransport` covers only the older protocol, so keep both real transports in `protocols.e2e.test.ts`.
 - Legacy sessions use `crypto.randomUUID()`, are stored after `handleRequest()` returns an ID, and are removed by `transport.onclose`. Modern HTTP groups registrations by the same IP/subnet key as the inbound rate limiter. Each map holds up to 100 entries with a 30-minute idle timeout. `/health` counts legacy sessions only.
-- Each registration has a 60-fetch rolling 60-second allowance and a separate inbound limit of 60 MCP requests per minute on HTTP. The shared public cache uses exact document inputs. If both URL and number were supplied, `via_url` tells the widget to send both again. A number lookup alone also returns a source URL, which must stay out of subsequent calls.
+- Legacy HTTP sessions allow 60 RIS fetches per rolling 60 seconds and 60 inbound MCP requests per minute. Anonymous stateless networks allow 240 each. The rolling network window survives eviction. The shared public cache uses exact document inputs. If both URL and number were supplied, `via_url` tells the widget to send both again. A number lookup alone also returns a source URL, which must stay out of subsequent calls. Viewer snapshot v2 preserves both inputs. A v1 snapshot for the same number can recover its missing URL from the widget’s mounting call.
 - Origin validation middleware on `/mcp`: requests without an Origin header pass (non-browser MCP clients); a present Origin must be in the `ALLOWED_ORIGINS` env var (comma-separated, exact match) or the request gets 403. Unset = no browser origin allowed (server-to-server default). Configured in the compose file on the host, not in this repo.
 - Dockerfile uses `HUSKY=0` env + `--frozen-lockfile` for production pnpm install
 

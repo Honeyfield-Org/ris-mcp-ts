@@ -654,21 +654,29 @@ callback per authenticated principal and call it on each new server. This preser
 HTTP validators and concurrency limits. Keep registrations and injected document caches separate
 for users whose credentials or data differ. A supplied `wrapHandler` still runs on cache hits.
 
-The bundled HTTP server uses a session for older clients. The 2026-07-28 protocol is stateless,
-so the public server groups its caches and both rate limits by client IP (IPv6 subnet).
-Users behind the same proxy can share this budget. The server trusts one proxy hop.
-For these shared caches, the viewer repeats the exact lookup inputs. A number paired with an
-explicit URL has its own cache entry. On stdio each connection has its own registration.
+The bundled HTTP server trusts one proxy hop. Older clients receive a session. MCP 2026-07-28
+uses stateless HTTP, so readers behind the same proxy or hosted connector can share one IP
+or IPv6 subnet. The server allows four times the session capacity for these networks.
+Only an authenticated host can reliably assign a separate allowance to each reader.
 
-- Four document loads can run at once across batches, single calls and viewer misses. Identical
-  pending lookups share a request. Cancelling one caller leaves the others running.
-- The HTTP server limits incoming MCP requests to 60 per minute and separately allows 60 RIS fetch
-  calls per registration in any 60 seconds. A batch of ten can require 30 fetches before retries and
-  redirects. Cache hits cost no fetches. If the budget runs out, the batch retains successful items
-  and reports errors for any remaining downloads. Library hosts can enforce their own limits through
-  the `fetch` hook. The HTTP limits do not apply to stdio.
-- The viewer keeps the original Markdown and offsets for ten minutes from the last successful open,
-  subject to a shared limit of ten documents and one million text characters. Reopening renews the
+| HTTP scope | MCP requests per minute | RIS fetches per rolling 60 seconds | Cached documents | Cached text characters |
+| --- | ---: | ---: | ---: | ---: |
+| Legacy session | 60 | 60 | 10 | 1,000,000 |
+| 2026-07-28 network | 240 | 240 | 40 | 4,000,000 |
+
+Across both protocols the HTTP server caches at most 100 million document characters.
+It keeps up to 100 legacy sessions and 100 network registrations. Removing a network registration
+leaves active calls and its rolling fetch allowance intact. The viewer repeats the exact lookup
+inputs so a number paired with an explicit URL has its own cache entry. On stdio each connection
+has its own registration and the HTTP rate limits do not apply.
+
+- Four document loads can run at once per registration across batches, single calls and viewer misses.
+  Identical pending lookups share a request. Cancelling one caller leaves the others running.
+- A batch of ten can require 30 fetches before retries and redirects. Cache hits cost no fetches.
+  If the budget runs out, the batch retains successful items and reports errors for any remaining
+  downloads. Library hosts can enforce their own limits through the `fetch` hook.
+- The viewer keeps the original Markdown and offsets for up to ten minutes from the last successful open.
+  The default library and stdio cache holds ten documents or one million characters. Reopening renews the
   paging window without extending HTTP freshness. Batch entries use spare capacity and are evicted
   first. Custom caches can opt into batch writes via `setBatch(key, value, alias)` and implement
   `delete(key)` to invalidate old snapshots when a viewer opens a `no-store` response. A batch
@@ -688,7 +696,7 @@ explicit URL has its own cache entry. On stdio each connection has its own regis
 
 ### Prerequisites
 
-- Node.js >= 20.19.0 (required by the Vite 7 widget build)
+- Node.js >= 20.19.0 for the server and build. For the full checks including jsdom 30, use Node 22.22.2+ on the 22.x line, 24.15+ on the 24.x line, or 26+.
 
 ### Setup
 

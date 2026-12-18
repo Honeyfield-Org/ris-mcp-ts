@@ -10,7 +10,11 @@
 
 import { describe, it, expect } from 'vitest';
 
-import { createDocumentCache, type CachedDocument } from '../document-cache.js';
+import {
+  createDocumentCache,
+  DocumentCacheBudget,
+  type CachedDocument,
+} from '../document-cache.js';
 
 // =============================================================================
 // Fixtures
@@ -19,6 +23,49 @@ import { createDocumentCache, type CachedDocument } from '../document-cache.js';
 function doc(text: string, sourceUrl = 'https://ris.bka.gv.at/x.html'): CachedDocument {
   return { text, outline: [], sourceUrl };
 }
+
+describe('shared HTTP document budget', () => {
+  it('evicts the least recently read document across isolated caches and removes aliases', () => {
+    const budget = new DocumentCacheBudget(6);
+    const a = createDocumentCache({ budget });
+    const b = createDocumentCache({ budget });
+    a.set('same', doc('abc'));
+    b.set('same', doc('def'), 'alias');
+    expect(a.get('same')?.text).toBe('abc');
+    a.set('more', doc('ghi'));
+    expect(b.get('alias')).toBeUndefined();
+    expect(b.size).toBe(0);
+    expect(a.chars + b.chars).toBe(6);
+  });
+
+  it('gives viewers priority over batch inserts in either cache', () => {
+    const budget = new DocumentCacheBudget(5);
+    const a = createDocumentCache({ budget });
+    const b = createDocumentCache({ budget });
+    a.set('viewer', doc('abc'));
+    b.setBatch?.('batch', doc('de'));
+    b.set('other', doc('xy'));
+    expect(b.get('batch')).toBeUndefined();
+    b.setBatch?.('batch', doc('cd'));
+    expect(a.get('viewer')?.text).toBe('abc');
+    expect(b.get('other')?.text).toBe('xy');
+    expect(b.size).toBe(1);
+  });
+
+  it('releases retired caches and ignores writes from calls that finish after eviction', () => {
+    const budget = new DocumentCacheBudget(6);
+    const active = createDocumentCache({ budget });
+    const retired = createDocumentCache({ budget });
+    active.set('old', doc('abc'));
+    retired.set('retired', doc('def'));
+    retired.dispose();
+    active.set('new', doc('xyz'));
+    retired.set('late', doc('123456'));
+    expect(retired.chars).toBe(0);
+    expect(active.chars).toBe(6);
+    expect(active.get('old')?.text).toBe('abc');
+  });
+});
 
 /** A controllable clock, so TTL expiry needs no timers and no waiting. */
 function fakeClock(start = 1_000_000): { now: () => number; advance: (ms: number) => void } {

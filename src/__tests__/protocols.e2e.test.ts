@@ -11,12 +11,26 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { app, sessions, sweepIdleSessions, VERSION } from '../http.js';
+import { app, MAX_SESSIONS, sessions, sweepIdleSessions, VERSION } from '../http.js';
 import { RIS_ERROR_META_KEY, RIS_TOOL_NAMES } from '../library.js';
+import * as servers from '../server.js';
 import { SEARCH_WIDGET_RESOURCE_URI, VIEWER_WIDGET_RESOURCE_URI } from '../widgets.js';
 
 const MODERN = '2026-07-28';
 const LEGACY = '2025-11-25';
+const clientInfo = { name: 'test', version: '1' };
+const discovery = {
+  jsonrpc: '2.0',
+  id: 2,
+  method: 'server/discover',
+  params: {
+    _meta: {
+      'io.modelcontextprotocol/protocolVersion': MODERN,
+      'io.modelcontextprotocol/clientInfo': clientInfo,
+      'io.modelcontextprotocol/clientCapabilities': {},
+    },
+  },
+} as const;
 const networkFetch = globalThis.fetch;
 let http: Server;
 let url: URL;
@@ -103,11 +117,123 @@ describe.each([LEGACY, MODERN])('MCP %s', (revision) => {
   );
 });
 
+it('allows a stdio discovery probe followed by a legacy initialize', async () => {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', fileURLToPath(new URL('../index.ts', import.meta.url))],
+  });
+  const replies: unknown[] = [];
+  transport.onmessage = (message) => replies.push(message);
+  try {
+    await transport.start();
+    await transport.send(discovery);
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'initialize',
+      params: { protocolVersion: LEGACY, capabilities: {}, clientInfo },
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(2), { timeout: 10_000 });
+    expect(replies).toMatchObject([
+      { id: 2, result: { supportedVersions: expect.arrayContaining([MODERN]) } },
+      { id: 3, result: { protocolVersion: LEGACY, serverInfo: { name: 'ris-mcp' } } },
+    ]);
+  } finally {
+    await transport.close();
+  }
+}, 15_000);
+
 const args = { dokumentnummer: 'NOR12019037' };
 const open = { name: 'ris_dokument', arguments: args };
 const section = { name: 'ris_dokument_abschnitt', arguments: args };
 
 describe('stateless HTTP', () => {
+  async function fillRegistrations(valid: boolean): Promise<void> {
+    for (let i = 1; i <= MAX_SESSIONS; i++) {
+      const post = request(app)
+        .post('/mcp')
+        .set('X-Forwarded-For', '198.51.100.' + i)
+        .set('Accept', 'application/json, text/event-stream')
+        .set('MCP-Protocol-Version', MODERN)
+        .set('Mcp-Method', 'server/discover');
+      await post.send(valid ? discovery : {}).expect(valid ? 200 : 400);
+    }
+  }
+
+  it('rejects a malformed Host as JSON after charging the inbound limit', async () => {
+    const response = await request(app)
+      .post('/mcp')
+      .set('Host', 'bad host')
+      .set('X-Forwarded-For', '192.0.2.10')
+      .send(discovery);
+    expect(response.status).toBe(400);
+    expect(response.type).toBe('application/json');
+    expect(response.headers.ratelimit).toBeDefined();
+  });
+
+  it('logs a failed server factory but keeps rejected envelopes out of the error log', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const failure = new Error('test factory failed');
+    const factory = vi.spyOn(servers, 'createServer').mockImplementationOnce(() => {
+      throw failure;
+    });
+    const post = () =>
+      request(app)
+        .post('/mcp')
+        .set('Accept', 'application/json, text/event-stream')
+        .set('MCP-Protocol-Version', MODERN)
+        .set('Mcp-Method', 'server/discover');
+    await post().send({}).expect(400);
+    expect(factory).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+    await post().send(discovery).expect(500);
+    expect(log).toHaveBeenCalledWith('RIS MCP HTTP:', failure);
+  });
+
+  it('keeps the viewer cache when rejected requests come from new networks', async () => {
+    const upstream = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response('<p>Text</p>'));
+    const client = clientFor(MODERN);
+    try {
+      await client.connect(httpTransport('192.0.2.11'));
+      await client.callTool(open);
+      await fillRegistrations(false);
+      expect((await client.callTool(section)).isError).toBeFalsy();
+      expect(upstream).toHaveBeenCalledTimes(1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('lets an in-flight call finish when its registration is evicted', async () => {
+    let finish: (() => void) | undefined;
+    let signal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_input, init) =>
+        new Promise((resolve, reject) => {
+          signal = init?.signal ?? undefined;
+          signal?.addEventListener('abort', () => reject(signal?.reason));
+          finish = () => resolve(new Response('<p>Erledigt</p>'));
+        }),
+    );
+    const client = clientFor(MODERN);
+    try {
+      await client.connect(httpTransport('192.0.2.12'));
+      const pending = client.callTool(open).catch((error: unknown) => error);
+      await vi.waitFor(() => expect(signal?.aborted).toBe(false));
+      await fillRegistrations(true);
+      finish?.();
+      expect(await pending).toMatchObject({
+        structuredContent: { text: expect.stringContaining('Erledigt') },
+      });
+      expect(signal?.aborted).toBe(false);
+    } finally {
+      finish?.();
+      await client.close();
+    }
+  }, 15_000);
+
   it('shares viewer state across requests, isolated by network and cleared on expiry', async () => {
     const upstream = vi
       .spyOn(globalThis, 'fetch')
@@ -171,28 +297,38 @@ describe('stateless HTTP', () => {
     }
   });
 
-  it('counts upstream fetches across requests even without a session', async () => {
+  it('allows multiple readers per network and keeps the rolling fetch limit across eviction', async () => {
     const upstream = vi
       .spyOn(globalThis, 'fetch')
       .mockImplementation(
         async () => new Response('<p>Text</p>', { headers: { 'cache-control': 'no-store' } }),
       );
     const client = clientFor(MODERN);
+    const second = clientFor(MODERN);
     try {
       await client.connect(httpTransport('192.0.2.4'));
+      await second.connect(httpTransport('192.0.2.4'));
       const batch = {
         name: 'ris_dokumente',
         arguments: { dokumentnummern: Array.from({ length: 10 }, (_, i) => 'NOR1201903' + i) },
       };
-      for (let i = 0; i < 6; i++) expect((await client.callTool(batch)).isError).toBeFalsy();
+      for (let i = 0; i < 24; i++) {
+        const reader = i < 6 ? client : second;
+        expect((await reader.callTool(batch)).isError).toBeFalsy();
+      }
+      await fillRegistrations(true);
       const limited = await client.callTool(open);
       expect(limited.isError).toBe(true);
       expect(limited._meta?.[RIS_ERROR_META_KEY]).toBe('client');
-      expect(upstream).toHaveBeenCalledTimes(60);
+      expect(upstream).toHaveBeenCalledTimes(240);
+      expect(limited.content).toMatchObject([{ text: expect.stringContaining('240 RIS-Abrufen') }]);
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+      expect((await second.callTool(open)).isError).toBeFalsy();
+      expect(upstream).toHaveBeenCalledTimes(241);
     } finally {
-      await client.close();
+      await Promise.all([client.close(), second.close()]);
     }
-  });
+  }, 15_000);
 
   it('cancels the upstream fetch when the HTTP client disconnects', async () => {
     let signal: AbortSignal | undefined;
@@ -223,7 +359,6 @@ describe('stateless HTTP', () => {
         .post('/mcp')
         .set('X-Forwarded-For', '192.0.2.7')
         .set('Accept', 'application/json, text/event-stream');
-    const clientInfo = { name: 'test', version: '1' };
     const init = await post().send({
       jsonrpc: '2.0',
       id: 1,
@@ -233,26 +368,15 @@ describe('stateless HTTP', () => {
     const id = init.headers['mcp-session-id'] as string;
     expect(sessions.has(id)).toBe(true);
     expect(init.headers.ratelimit).toContain('remaining=59,');
-    const discovery = await post()
+    const response = await post()
       .set('Mcp-Session-Id', id)
       .set('Mcp-Method', 'server/discover')
       .set('MCP-Protocol-Version', MODERN)
-      .send({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'server/discover',
-        params: {
-          _meta: {
-            'io.modelcontextprotocol/protocolVersion': MODERN,
-            'io.modelcontextprotocol/clientInfo': clientInfo,
-            'io.modelcontextprotocol/clientCapabilities': {},
-          },
-        },
-      });
-    expect(discovery.status).toBe(200);
-    expect(discovery.headers.ratelimit).toContain('remaining=58,');
-    expect(discovery.headers['mcp-session-id']).toBeUndefined();
-    expect(discovery.body.result.supportedVersions).toContain(MODERN);
+      .send(discovery);
+    expect(response.status).toBe(200);
+    expect(response.headers.ratelimit).toContain('limit=240, remaining=239,');
+    expect(response.headers['mcp-session-id']).toBeUndefined();
+    expect(response.body.result.supportedVersions).toContain(MODERN);
   });
 
   it('keeps malformed modern requests out of the session transport', async () => {
