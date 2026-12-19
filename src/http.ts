@@ -90,8 +90,82 @@ app.use('/mcp', validateOrigin);
 const NETWORK_CAPACITY = 4;
 const SESSION_LIMIT = 60;
 const NETWORK_LIMIT = SESSION_LIMIT * NETWORK_CAPACITY;
+const FETCH_WINDOW_MS = 60_000;
 const documentBudget = new DocumentCacheBudget(100_000_000);
-const networkFetches = new Map<string, number[]>();
+
+// Hard bound on the networks whose rolling fetch window is held at once. A
+// window outlives its registration on purpose, so the registration cap of 100
+// does not bound it: without a cap of its own the map grew with every address
+// that fetched once. Allow 100 times the registration capacity. At most
+// 10,000 × 240 timestamps occupy about 20 MB before array and map overhead.
+const MAX_NETWORK_WINDOWS = 10_000;
+
+/** Drop the timestamps that have left the rolling window; true if `limit` is reached. */
+function windowFull(starts: number[], now: number, limit: number): boolean {
+  while (starts.length && starts[0] <= now - FETCH_WINDOW_MS) starts.shift();
+  return starts.length >= limit;
+}
+
+/**
+ * Rolling per-network fetch windows with a hard bound on how many are held.
+ *
+ * The map is ordered by last charge, oldest first, so the fully expired windows
+ * sit at its head and every charge clears them in passing — no window waits for
+ * the five-minute sweep. A window that still holds a timestamp is never removed
+ * or reset, whatever happens to the registration that charged it.
+ *
+ * At capacity a network without a window is charged to one shared overflow
+ * window of the same `limit`: late networks keep working, together, at one
+ * network's rate. When a slot opens, carry over the network's outstanding
+ * charges. Keep them in the shared window too until they expire so opening
+ * a slot cannot replenish either allowance early.
+ */
+export function createNetworkWindows(
+  limit: number,
+  maxNetworks: number,
+): {
+  charge(network: string, now: number): boolean;
+  prune(now: number): void;
+  readonly size: number;
+} {
+  const windows = new Map<string, number[]>();
+  const overflow: { network: string; at: number }[] = [];
+
+  function prune(now: number): void {
+    while (overflow.length && overflow[0].at <= now - FETCH_WINDOW_MS) overflow.shift();
+    for (const [key, starts] of windows) {
+      if (starts[starts.length - 1] > now - FETCH_WINDOW_MS) break;
+      windows.delete(key);
+    }
+  }
+
+  return {
+    charge(network, now): boolean {
+      prune(now);
+      const own = windows.get(network);
+      if (own === undefined && windows.size >= maxNetworks) {
+        if (overflow.length >= limit) return false;
+        overflow.push({ network, at: now });
+        return true;
+      }
+      const starts =
+        own ?? overflow.filter((item) => item.network === network).map((item) => item.at);
+      // A refused charge leaves the window where it is: its last timestamp, and
+      // with it its place in the expiry order, has not changed.
+      if (windowFull(starts, now, limit)) return false;
+      starts.push(now);
+      windows.delete(network);
+      windows.set(network, starts);
+      return true;
+    },
+    prune,
+    get size(): number {
+      return windows.size;
+    },
+  };
+}
+
+const networkWindows = createNetworkWindows(NETWORK_LIMIT, MAX_NETWORK_WINDOWS);
 
 // A single batch can trigger ten direct loads, ten fallback searches and ten
 // content downloads, plus retries and redirects. Charge each fetch at dispatch,
@@ -99,16 +173,18 @@ const networkFetches = new Map<string, number[]>();
 // dispatch so even a retired registration charges the same quota as its successor.
 function createLimitedFetch(network?: string): FetchLike {
   const sessionStarts: number[] = [];
-  const limit = network === undefined ? SESSION_LIMIT : NETWORK_LIMIT;
   // Reject synchronously before risFetch counts a dispatched request.
   return (url, init) => {
     init.signal?.throwIfAborted();
-    const starts = network === undefined ? sessionStarts : (networkFetches.get(network) ?? []);
     const now = Date.now();
-    while (starts.length && starts[0] <= now - 60_000) starts.shift();
-    if (starts.length >= limit) throw new SessionRateLimitError(limit);
-    if (network !== undefined && !starts.length) networkFetches.set(network, starts);
-    starts.push(now);
+    if (network !== undefined) {
+      if (!networkWindows.charge(network, now)) throw new SessionRateLimitError(NETWORK_LIMIT);
+    } else {
+      if (windowFull(sessionStarts, now, SESSION_LIMIT)) {
+        throw new SessionRateLimitError(SESSION_LIMIT);
+      }
+      sessionStarts.push(now);
+    }
     return fetch(url, init);
   };
 }
@@ -215,21 +291,52 @@ function registrationFor(key: string): ModernRegistration {
 // closing unrelated HTTP requests. Only shutdown closes the handler.
 interface ModernRequest {
   key: string;
-  error?: Error;
+  res: Response;
+  seen: WeakSet<Error>;
+  pending: Error[];
 }
 const modernRequest = new AsyncLocalStorage<ModernRequest>();
-function reportModernError(error: Error): void {
-  // The SDK also reports ordinary 4xx rejections via onerror. Log server errors
-  // once the adapter has selected the status, without logging rejected payloads.
-  const context = modernRequest.getStore();
-  if (context) context.error = error;
-  else console.error('RIS MCP HTTP:', error);
+const MAX_PENDING_ERRORS = 8;
+
+// SDK errors can quote entire requests, including credentials. Keep diagnostics
+// to the response status, error type and stack locations, even for non-JSON input.
+function logModernError(error: Error, status?: number): void {
+  const name = /^[A-Za-z]{0,40}Error$/.test(error.name) ? error.name : 'Error';
+  const frames = (error.stack ?? '')
+    .split('\n')
+    .slice(error.message.split('\n').length)
+    .filter((line) => /^\s+at /.test(line))
+    .slice(0, 8);
+  console.error('RIS MCP HTTP:', [`${status ?? 'SDK'} ${name}`, ...frames].join('\n'));
 }
+
+// Rejections also reach onerror. Wait for the HTTP status before logging them.
+// A JSON-RPC failure or a stream that has already started can still have HTTP 200.
+function reportModernError(error: Error, context = modernRequest.getStore()): void {
+  if (!context) {
+    logModernError(error);
+    return;
+  }
+  if (context.seen.has(error)) return;
+  context.seen.add(error);
+  if (!context.res.headersSent) {
+    if (context.pending.length < MAX_PENDING_ERRORS) context.pending.push(error);
+  } else if (!isClientRejection(context.res)) logModernError(error, context.res.statusCode);
+}
+
+function isClientRejection(res: Response): boolean {
+  return res.statusCode >= 400 && res.statusCode < 500;
+}
+
 const modernHandler = createMcpHandler(
   () => {
     const context = modernRequest.getStore();
     if (!context) throw new Error('Missing HTTP request context');
-    return createServer(registrationFor(context.key).register);
+    const server = createServer(registrationFor(context.key).register);
+    // Failures after the response has started — a result that cannot be encoded
+    // or written to the stream — reach only the per-request server's onerror.
+    server.server.onerror = (error) => reportModernError(error, context);
+    return server;
   },
   { legacy: 'reject', onerror: reportModernError },
 );
@@ -285,9 +392,7 @@ export function registerSession(
  * Returns the number of evicted sessions. Exported for testability.
  */
 export function sweepIdleSessions(now: number = Date.now()): number {
-  for (const [key, starts] of networkFetches) {
-    if (now - starts[starts.length - 1] >= 60_000) networkFetches.delete(key);
-  }
+  networkWindows.prune(now);
   for (const [key, entry] of modernRegistrations) {
     if (now - entry.lastActivity > SESSION_IDLE_TIMEOUT_MS) retireRegistration(key);
   }
@@ -333,9 +438,17 @@ app.get('/health', (_req: Request, res: Response) => {
 // Modern requests use only POST. Session creation, reuse, GET and DELETE are legacy.
 app.post('/mcp', async (req: Request, res: Response) => {
   if (res.locals.modern) {
-    const context: ModernRequest = { key: networkKey(req) };
-    await modernRequest.run(context, () => handleModern(req, res, req.body));
-    if (context.error && res.statusCode >= 500) console.error('RIS MCP HTTP:', context.error);
+    const context: ModernRequest = { key: networkKey(req), res, pending: [], seen: new WeakSet() };
+    try {
+      await modernRequest.run(context, () => handleModern(req, res, req.body));
+    } finally {
+      // The status is final now. Anything reported once the headers were out
+      // has already been judged in reportModernError.
+      const reported = context.pending.splice(0);
+      if (!isClientRejection(res)) {
+        for (const error of reported) logModernError(error, res.statusCode);
+      }
+    }
     return;
   }
 

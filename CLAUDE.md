@@ -31,7 +31,7 @@ generated sources are never stale; you rarely call it by hand.
 ## Testing
 
 ```bash
-pnpm test                # Server unit tests (1217 tests, 26 files) — node env
+pnpm test                # Server unit tests (1227 tests, 26 files) — node env
 pnpm run test:ui         # Widget tests under ui/ (456 tests, 10 files) — jsdom env
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report
@@ -308,7 +308,7 @@ Each tool lives in `src/tools/<name>.ts` and exports a `register<Name>Tool(serve
 - **Timeout**: 30,000ms (30 seconds)
 - **Character limit**: 25,000 characters (formatting.ts `CHARACTER_LIMIT`, exported — it is also the chunk size of `ris_dokument_abschnitt`)
 - **Structured-content budget**: 45,000 characters of serialized `structuredContent` per search page (structured-search.ts `DEFAULT_STRUCTURED_CONTENT_BUDGET`, env `RIS_STRUCTURED_CONTENT_BUDGET`); a page over it is delivered at the next smaller RIS page size whose offset stays exact, never by cutting `documents[]`
-- **Document cache**: 10 entries / 1,000,000 characters by default, 40 / 4,000,000 per stateless HTTP network. All HTTP registrations share a 100,000,000-character ceiling. Entries expire 10 minutes after the last viewer open. Batch entries are evicted first (document-cache.ts).
+- **Document cache**: 10 entries / 1,000,000 characters by default, 40 / 4,000,000 per stateless HTTP network. All HTTP registrations share a 100,000,000-character ceiling. Entries expire 10 minutes after the last viewer open. Batch entries are evicted first, and a batch that does not fit beside the live viewers — in its own cache or under the shared ceiling — is refused before anything is evicted for it (document-cache.ts).
 - **Pagination**: 10/20/50/100 documents per page (mapped via `limitToDokumenteProSeite()` in types.ts)
 - **Allowed document hosts**: `data.bka.gv.at`, `www.ris.bka.gv.at`, `ris.bka.gv.at`, `ogd.ris.bka.gv.at` (SSRF protection in client.ts)
 
@@ -546,6 +546,12 @@ first registered resource switches it on for every client, including those that
 will never render anything. Accepted deliberately: non-UI clients ignore the
 capability and the text path of all 14 tools is unchanged.
 
+**Tool and resource lists are static.** `createServer()` sets `listChanged: false`
+on all transports. With no resource subscriptions or prompts, the SDK acknowledges
+`subscriptions/listen` with empty `notifications`, sends the `complete` result and
+ends the stream. If lists become dynamic, add a per-network subscription limit
+before advertising change notifications.
+
 **CSP lives on the resource, not on the tool.** `McpUiToolMeta` types `csp` and
 `permissions` as `never` because hosts read the policy from the `resources/read`
 content item (falling back to the `resources/list` entry) and ignore it on the
@@ -653,7 +659,9 @@ Direct pushes to main are blocked — version-bump commits go through a PR as we
 
 - Pass the Express-parsed `req.body` to both SDK adapters. Let the SDK route malformed protocol claims to the modern validator. `InMemoryTransport` covers only the older protocol, so keep both real transports in `protocols.e2e.test.ts`.
 - Legacy sessions use `crypto.randomUUID()`, are stored after `handleRequest()` returns an ID, and are removed by `transport.onclose`. Modern HTTP groups registrations by the same IP/subnet key as the inbound rate limiter. Each map holds up to 100 entries with a 30-minute idle timeout. `/health` counts legacy sessions only.
-- Legacy HTTP sessions allow 60 RIS fetches per rolling 60 seconds and 60 inbound MCP requests per minute. Anonymous stateless networks allow 240 each. The rolling network window survives eviction. The shared public cache uses exact document inputs. If both URL and number were supplied, `via_url` tells the widget to send both again. A number lookup alone also returns a source URL, which must stay out of subsequent calls. Viewer snapshot v2 preserves both inputs. A v1 snapshot for the same number can recover its missing URL from the widget’s mounting call.
+- Legacy HTTP sessions allow 60 RIS fetches per rolling 60 seconds and 60 inbound MCP requests per minute. Anonymous stateless networks allow 240 each. The rolling network window survives eviction. The server tracks up to 10,000 network windows (`MAX_NETWORK_WINDOWS`). Each charge prunes expired windows. At capacity, further networks share 240 fetches per rolling minute. Their own recent charges carry over when a dedicated slot becomes available.
+- The shared public cache uses exact document inputs. If both URL and number were supplied, `via_url` tells the widget to send both again. A number lookup alone also returns a source URL, which must stay out of subsequent calls. Viewer snapshot v2 preserves both inputs. A v1 snapshot for the same number can recover its missing URL from the widget’s mounting call.
+- For 2026-07-28 HTTP, capture errors reported by the handler, adapter and per-request server. Buffer up to eight errors until the status is known. Suppress 4xx rejections, including 499 for a disconnect. For other statuses, including HTTP 200 during streaming, log each error object once per request with its status, type and stack frames. SDK messages can include request data, so omit them.
 - Origin validation middleware on `/mcp`: requests without an Origin header pass (non-browser MCP clients); a present Origin must be in the `ALLOWED_ORIGINS` env var (comma-separated, exact match) or the request gets 403. Unset = no browser origin allowed (server-to-server default). Configured in the compose file on the host, not in this repo.
 - Dockerfile uses `HUSKY=0` env + `--frozen-lockfile` for production pnpm install
 

@@ -84,6 +84,13 @@ describe.each([LEGACY, MODERN])('MCP %s', (revision) => {
         await client.connect(transport);
         expect(client.getNegotiatedProtocolVersion()).toBe(revision);
         expect(client.getServerVersion()).toEqual({ name: 'ris-mcp', version: VERSION });
+        // Static lists: nothing to subscribe to, on either protocol or transport.
+        expect(client.getServerCapabilities()).toMatchObject({
+          tools: { listChanged: false },
+          resources: { listChanged: false },
+        });
+        expect(client.getServerCapabilities()?.resources?.subscribe).toBeUndefined();
+        expect(client.getServerCapabilities()?.prompts).toBeUndefined();
         if (transport instanceof StreamableHTTPClientTransport) {
           expect(Boolean(transport.sessionId)).toBe(revision === LEGACY);
           expect(sessions.size).toBe(revision === LEGACY ? 1 : 0);
@@ -187,7 +194,97 @@ describe('stateless HTTP', () => {
     expect(factory).not.toHaveBeenCalled();
     expect(log).not.toHaveBeenCalled();
     await post().send(discovery).expect(500);
-    expect(log).toHaveBeenCalledWith('RIS MCP HTTP:', failure);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith('RIS MCP HTTP:', expect.stringContaining('500 Error'));
+  });
+
+  const listen = {
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'subscriptions/listen',
+    params: {
+      notifications: {
+        toolsListChanged: true,
+        promptsListChanged: true,
+        resourcesListChanged: true,
+        resourceSubscriptions: [VIEWER_WIDGET_RESOURCE_URI],
+      },
+      _meta: discovery.params._meta,
+    },
+  } as const;
+  const postListen = () =>
+    request(app)
+      .post('/mcp')
+      .set('X-Forwarded-For', '192.0.2.20')
+      .set('Accept', 'application/json, text/event-stream')
+      .set('MCP-Protocol-Version', MODERN)
+      .set('Mcp-Method', 'subscriptions/listen')
+      .send(listen);
+
+  it('completes a subscriptions/listen at once instead of holding a stream open', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    // supertest resolves only when the response has ended: a held subscription
+    // would run into the test timeout here.
+    for (let i = 0; i < 30; i++) {
+      const response = await postListen().expect(200);
+      expect(response.type).toBe('text/event-stream');
+      const frames = response.text
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => JSON.parse(line.slice(6)) as Record<string, unknown>);
+      expect(frames).toMatchObject([
+        { method: 'notifications/subscriptions/acknowledged', params: { notifications: {} } },
+        { id: 7, result: { resultType: 'complete' } },
+      ]);
+      expect(Object.keys((frames[0].params as { notifications: object }).notifications)).toEqual(
+        [],
+      );
+    }
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it('logs an SDK error answered with HTTP 200 exactly once and without its payload', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const failure = new Error('close failed {"authorization":"Bearer geheim"}');
+    const createServer = servers.createServer;
+    vi.spyOn(servers, 'createServer').mockImplementationOnce((register) => {
+      const server = createServer(register);
+      // The listen branch closes its per-request server while the response is
+      // already on its way out as 200 — the SDK reports the failure, the status
+      // never shows it.
+      server.close = () => Promise.reject(failure);
+      return server;
+    });
+    await postListen().expect(200);
+    await vi.waitFor(() => expect(log).toHaveBeenCalledTimes(1));
+    expect(log).toHaveBeenCalledWith('RIS MCP HTTP:', expect.stringContaining('200 Error'));
+    expect(JSON.stringify(log.mock.calls)).not.toContain('geheim');
+
+    // An ordinary listen afterwards adds nothing.
+    await postListen().expect(200);
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs late stream errors once per request, even when the SDK reuses an error', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const failure = new TypeError('write failed: Bearer private-token');
+    const createServer = servers.createServer;
+    const callbacks: (() => void)[] = [];
+    vi.spyOn(servers, 'createServer').mockImplementation((register) => {
+      const server = createServer(register);
+      callbacks.push(() => server.server.onerror?.(failure));
+      return server;
+    });
+    await postListen().expect(200);
+    await postListen().expect(200);
+    expect(callbacks).toHaveLength(2);
+    for (const notify of callbacks) {
+      notify();
+      notify();
+    }
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalledWith('RIS MCP HTTP:', expect.stringContaining('200 TypeError'));
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private-token');
   });
 
   it('keeps the viewer cache when rejected requests come from new networks', async () => {
@@ -331,6 +428,7 @@ describe('stateless HTTP', () => {
   }, 15_000);
 
   it('cancels the upstream fetch when the HTTP client disconnects', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     let signal: AbortSignal | undefined;
     vi.spyOn(globalThis, 'fetch').mockImplementation(
       (_input, init) =>
@@ -348,6 +446,7 @@ describe('stateless HTTP', () => {
       controller.abort();
       await expect(pending).rejects.toThrow();
       await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+      expect(log).not.toHaveBeenCalled();
     } finally {
       await client.close();
     }

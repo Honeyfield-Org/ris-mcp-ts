@@ -50,7 +50,8 @@ export interface DocumentCacheOptions {
 
 interface CacheEntry {
   value: CachedDocument;
-  storedAt: number;
+  /** Absolute expiry, so the shared budget can judge entries of any cache. */
+  expiresAt: number;
   batch: boolean;
 }
 
@@ -59,12 +60,33 @@ export class DocumentCacheBudget {
   private readonly batches = new Map<CacheEntry, () => void>();
   private readonly viewers = new Map<CacheEntry, () => void>();
   private chars = 0;
+  private viewerChars = 0;
 
   constructor(private readonly maxChars: number) {}
 
   remove(entry: CacheEntry): void {
-    const queue = entry.batch ? this.batches : this.viewers;
-    if (queue.delete(entry)) this.chars -= entry.value.text.length;
+    if (this.batches.delete(entry)) this.chars -= entry.value.text.length;
+    else if (this.viewers.delete(entry)) {
+      this.chars -= entry.value.text.length;
+      this.viewerChars -= entry.value.text.length;
+    }
+  }
+
+  /**
+   * Whether a batch document of `chars` fits beside every live viewer. Asked
+   * before the owning cache changes anything: a batch that cannot stay must not
+   * cost an older batch its place on the way out. Expired entries of any cache
+   * are released first, since they reserve nothing.
+   */
+  admitsBatch(chars: number, now: number): boolean {
+    // Only scan other registrations for expired entries under memory pressure.
+    if (this.chars + chars <= this.maxChars) return true;
+    for (const queue of [this.batches, this.viewers]) {
+      for (const [entry, evict] of queue) {
+        if (now > entry.expiresAt) evict(); // drop() also releases the budget
+      }
+    }
+    return this.viewerChars + chars <= this.maxChars;
   }
 
   track(entry: CacheEntry, evict: () => void): void {
@@ -73,11 +95,16 @@ export class DocumentCacheBudget {
       evict();
       return;
     }
-    const queue = entry.batch ? this.batches : this.viewers;
-    queue.set(entry, evict);
+    if (entry.batch) this.batches.set(entry, evict);
+    else {
+      this.viewers.set(entry, evict);
+      this.viewerChars += entry.value.text.length;
+    }
     this.chars += entry.value.text.length;
     while (this.chars > this.maxChars) {
-      // The newest batch entry is itself a candidate before any viewer.
+      // Oldest batch first, then the oldest viewer. The entry just tracked is
+      // the youngest of its queue and is never reached: a viewer fits the
+      // budget on its own, and a batch was admitted beside the viewers.
       const oldest = this.batches.values().next().value ?? this.viewers.values().next().value;
       if (!oldest) break;
       oldest(); // drop() also releases the budget and aliases
@@ -143,10 +170,11 @@ export function createDocumentCache(
     // An expired viewer no longer reserves space. A live one owns both names,
     // even if a batch has just fetched a newer version of the same document.
     for (const [primary, entry] of entries) {
-      if (storedAt - entry.storedAt > ttlMs) drop(primary);
+      if (storedAt > entry.expiresAt) drop(primary);
     }
     if (batch) {
       let viewerChars = 0;
+      let viewerCount = 0;
       for (const [primary, entry] of entries) {
         if (entry.batch) continue;
         if (
@@ -155,8 +183,15 @@ export function createDocumentCache(
         )
           return;
         viewerChars += entry.value.text.length;
+        viewerCount += 1;
       }
-      if (viewerChars + value.text.length > maxChars) return;
+      // Decide before anything is dropped whether the batch can stay beside the
+      // viewers — here and under the shared budget. Past this point it is
+      // stored for certain, so the evictions below only ever make room for an
+      // entry that remains; a refused batch leaves older batches, their aliases
+      // and their LRU order untouched.
+      if (viewerCount >= maxEntries || viewerChars + value.text.length > maxChars) return;
+      if (budget && !budget.admitsBatch(value.text.length, storedAt)) return;
     }
 
     // Every previous copy of this document goes first, under either name —
@@ -181,7 +216,7 @@ export function createDocumentCache(
       return;
     }
 
-    const stored = { value, storedAt, batch };
+    const stored = { value, expiresAt: storedAt + ttlMs, batch };
     entries.set(key, stored);
     chars += value.text.length;
 
@@ -217,7 +252,7 @@ export function createDocumentCache(
       // TTL is checked on read rather than on a timer: a timer would keep the
       // process alive and buy nothing, since an unread entry costs only memory
       // the eviction below reclaims anyway.
-      if (now() - entry.storedAt > ttlMs) {
+      if (now() > entry.expiresAt) {
         drop(primary);
         return undefined;
       }

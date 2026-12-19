@@ -52,6 +52,74 @@ describe('shared HTTP document budget', () => {
     expect(b.size).toBe(1);
   });
 
+  it('refuses a batch that cannot stay beside the viewers without evicting an older batch', () => {
+    const budget = new DocumentCacheBudget(10);
+    const a = createDocumentCache({ budget });
+    const b = createDocumentCache({ budget });
+    const c = createDocumentCache({ budget });
+    a.set('viewer', doc('1234567'));
+    b.setBatch?.('batch', doc('abc'), 'batch-alias');
+    c.setBatch?.('late', doc('12345'));
+    expect(c.size).toBe(0);
+    expect(b.get('batch-alias')?.text).toBe('abc');
+    expect(a.get('viewer')?.text).toBe('1234567');
+
+    // Same outcome when all three live in one cache whose own bounds are wider.
+    const sharedBudget = new DocumentCacheBudget(10);
+    const one = createDocumentCache({ budget: sharedBudget });
+    one.set('viewer', doc('1234567'));
+    one.setBatch?.('batch', doc('abc'), 'batch-alias');
+    one.setBatch?.('late', doc('12345'), 'late-alias');
+    expect(one.get('late')).toBeUndefined();
+    expect(one.get('late-alias')).toBeUndefined();
+    expect(one.get('batch-alias')?.text).toBe('abc');
+    expect(one.chars).toBe(10);
+  });
+
+  it('makes room for an admitted batch by evicting the least recently read batch only', () => {
+    const budget = new DocumentCacheBudget(10);
+    const a = createDocumentCache({ budget });
+    const b = createDocumentCache({ budget });
+    a.set('viewer', doc('1234'));
+    a.setBatch?.('first', doc('abc'), 'first-alias');
+    b.setBatch?.('second', doc('def'));
+    expect(a.get('first')?.text).toBe('abc'); // now younger than 'second'
+    b.setBatch?.('third', doc('ghi'));
+    expect(b.get('second')).toBeUndefined();
+    expect(a.get('first-alias')?.text).toBe('abc');
+    expect(b.get('third')?.text).toBe('ghi');
+    expect(a.get('viewer')?.text).toBe('1234');
+    expect(a.chars + b.chars).toBe(10);
+  });
+
+  it('keeps the budget exact across replacement, expiry in another cache and dispose', () => {
+    const clock = fakeClock();
+    const budget = new DocumentCacheBudget(10);
+    const a = createDocumentCache({ budget, ttlMs: 1_000, now: clock.now });
+    const b = createDocumentCache({ budget, ttlMs: 60_000, now: clock.now });
+    a.set('viewer', doc('1234567'));
+    b.setBatch?.('batch', doc('abc'));
+    // Replacing a batch releases its old share before the new one is charged.
+    b.setBatch?.('batch', doc('xyz'));
+    expect(b.chars).toBe(3);
+    b.setBatch?.('wide', doc('12345'));
+    expect(b.get('wide')).toBeUndefined();
+
+    // The viewer in the other cache has expired: it reserves nothing any more.
+    clock.advance(1_001);
+    b.setBatch?.('wide', doc('1234567'));
+    expect(a.size).toBe(0);
+    expect(b.get('batch')?.text).toBe('xyz');
+    expect(b.get('wide')?.text).toBe('1234567');
+
+    // dispose() returns the whole share: a full-budget viewer fits again
+    // without evicting anything that is still alive.
+    b.dispose();
+    a.set('full', doc('1234567890'));
+    expect(a.get('full')?.text).toBe('1234567890');
+    expect(a.chars + b.chars).toBe(10);
+  });
+
   it('releases retired caches and ignores writes from calls that finish after eviction', () => {
     const budget = new DocumentCacheBudget(6);
     const active = createDocumentCache({ budget });

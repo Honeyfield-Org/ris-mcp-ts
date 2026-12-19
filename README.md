@@ -666,7 +666,12 @@ Only an authenticated host can reliably assign a separate allowance to each read
 
 Across both protocols the HTTP server caches at most 100 million document characters.
 It keeps up to 100 legacy sessions and 100 network registrations. Removing a network registration
-leaves active calls and its rolling fetch allowance intact. The viewer repeats the exact lookup
+leaves active calls and its rolling fetch allowance intact. The server tracks individual allowances
+for up to 10,000 networks. At capacity, additional networks share 240 RIS fetches per rolling minute.
+When a slot becomes available, each network carries its own recent fetches into its new allowance.
+
+Tool and resource lists stay fixed, so the server declares `listChanged: false` and completes
+`subscriptions/listen` requests immediately. The viewer repeats the exact lookup
 inputs so a number paired with an explicit URL has its own cache entry. On stdio each connection
 has its own registration and the HTTP rate limits do not apply.
 
@@ -678,7 +683,8 @@ has its own registration and the HTTP rate limits do not apply.
 - The viewer keeps the original Markdown and offsets for up to ten minutes from the last successful open.
   The default library and stdio cache holds ten documents or one million characters. Reopening renews the
   paging window without extending HTTP freshness. Batch entries use spare capacity and are evicted
-  first. Custom caches can opt into batch writes via `setBatch(key, value, alias)` and implement
+  first. The cache skips batch entries that cannot fit alongside open viewer documents.
+  Custom caches can opt into batch writes via `setBatch(key, value, alias)` and implement
   `delete(key)` to invalidate old snapshots when a viewer opens a `no-store` response. A batch
   receiving `no-store` leaves the original text available for paging. JSON renderings stay out of this cache.
 - Explicit `max-age` allows reuse within the local limits. A stale response with an ETag can be
