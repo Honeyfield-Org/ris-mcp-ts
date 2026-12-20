@@ -10,12 +10,14 @@
 
 import { fetchContext, risFetch } from './fetch-context.js';
 import { cachePolicy, type CachePolicy } from './http-cache.js';
+import { risScheduler } from './ris-scheduler.js';
 import type {
   NormalizedSearchResults,
   RawApiResponse,
   RawDocumentReference,
   RawHitsInfo,
 } from './types.js';
+import { VERSION } from './version.js';
 
 // =============================================================================
 // Custom Errors
@@ -85,8 +87,8 @@ const DEFAULT_TIMEOUT = 30000; // 30 seconds in milliseconds
 const TRANSIENT_STATUS_CODES = new Set([502, 503, 504]);
 /** HTTP status codes that carry a redirect `Location` header. */
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
-/** Maximum redirect hops followed when fetching a RIS document. */
-const MAX_DOCUMENT_REDIRECTS = 5;
+/** Maximum redirect hops followed per RIS request. */
+const MAX_REDIRECTS = 5;
 /** Delay before the single retry of a transient failure. */
 const RETRY_DELAY_MS = 500;
 
@@ -268,9 +270,72 @@ function extractSearchResults(parsedResponse: RawApiResponse): NormalizedSearchR
   };
 }
 
-/**
- * Perform a single request attempt against the RIS API.
- */
+/** Keep the slot until the body finishes. Automatic redirects would bypass it. */
+async function fetchHop(
+  url: string,
+  signal: AbortSignal,
+  headers: Record<string, string>,
+): Promise<{ response: Response; text: string }> {
+  const result = await risScheduler.run(signal, async () => {
+    const response = await risFetch(url, { method: 'GET', headers, redirect: 'manual', signal });
+    risScheduler.observe(response);
+    if (REDIRECT_STATUS_CODES.has(response.status) || response.status === 304) {
+      await response.body?.cancel();
+      return { response, text: '' };
+    }
+    return { response, text: await response.text() };
+  });
+  if (!result) {
+    const status = risScheduler.cooldownStatus;
+    if (status !== undefined && status >= 500) {
+      throw new RISAPIError(
+        'Das RIS ist vorübergehend nicht verfügbar. Bitte später erneut versuchen.',
+        status,
+      );
+    }
+    throw new RISAPIError('Das RIS-Abruflimit ist erreicht. Bitte später erneut versuchen.', 429);
+  }
+  return result;
+}
+
+/** Charge each hop separately. Never forward a validator to a redirect target. */
+async function fetchText(
+  url: string,
+  signal: AbortSignal,
+  kind: 'search' | 'document',
+  validator?: string,
+): Promise<{ response: Response; text: string; redirected: boolean }> {
+  let current = url;
+  for (let hops = 0; ; hops++) {
+    const headers: Record<string, string> = {
+      // Avoid idle keep-alive connections to multiple RIS hosts.
+      Connection: 'close',
+      'User-Agent': `ris-mcp-ts/${VERSION} (+https://github.com/Honeyfield-Org/ris-mcp-ts)`,
+    };
+    if (kind === 'search') headers.Accept = 'application/json';
+    if (!hops && validator) headers['If-None-Match'] = validator;
+    const { response, text } = await fetchHop(current, signal, headers);
+    if (!REDIRECT_STATUS_CODES.has(response.status)) {
+      return { response, text, redirected: hops > 0 || response.redirected };
+    }
+    if (hops >= MAX_REDIRECTS) {
+      throw new RISAPIError(
+        `Too many redirects fetching ${kind} (max ${MAX_REDIRECTS})`,
+        response.status,
+      );
+    }
+    const location = response.headers?.get('location')?.trim();
+    if (!location) {
+      throw new RISAPIError(
+        `HTTP error ${response.status} fetching ${kind}: redirect without Location header`,
+        response.status,
+      );
+    }
+    current = resolveAllowedRedirectUrl(location, current, response.status);
+  }
+}
+
+/** Perform a single request attempt against the RIS API. */
 async function requestOnce(
   url: string,
   endpoint: string,
@@ -289,16 +354,14 @@ async function requestOnce(
   const timeoutId = setTimeout(() => controller.abort(), timeout);
 
   try {
-    const response = await risFetch(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        ...(validator ? { 'If-None-Match': validator } : {}),
-      },
-      signal: withTimeoutSignal(controller.signal, signal),
-    });
+    const { response, text, redirected } = await fetchText(
+      url,
+      withTimeoutSignal(controller.signal, signal),
+      'search',
+      validator,
+    );
 
-    if (response.status === 304 && previous && validator && context && !response.redirected) {
+    if (response.status === 304 && previous && validator && context && !redirected) {
       const tag = response.headers.get('etag');
       if (tag && tag !== validator) throw new RISAPIError('Unexpected ETag on 304', 304);
       context.pages.update(url, previous.body, response, previous.policy);
@@ -307,18 +370,17 @@ async function requestOnce(
     }
 
     if (!response.ok) {
-      const text = await response.text();
       throw new RISAPIError(
         `HTTP error ${response.status} for ${endpoint}: ${text}`,
         response.status,
       );
     }
 
-    const jsonText = await response.text();
-    const parsed = parseJsonResponse(jsonText);
+    const parsed = parseJsonResponse(text);
     const result = extractSearchResults(parsed);
     signal?.throwIfAborted();
-    context?.pages.update(url, jsonText, response);
+    if (redirected) context?.pages.delete(url);
+    else context?.pages.update(url, text, response);
     return result;
   } catch (e) {
     // The combined signal makes a timeout and a caller cancellation look alike
@@ -375,7 +437,8 @@ async function searchWithRetry(
   try {
     return await requestOnce(urlString, endpoint, timeout, signal);
   } catch (e) {
-    if (!isTransientError(e)) {
+    // Keep the original upstream error if the provider has suspended retries.
+    if (!isTransientError(e) || risScheduler.cooldownStatus !== undefined) {
       throw e;
     }
     // A cancelled request is not a transient upstream error: `delay` rejects
@@ -467,7 +530,7 @@ export async function searchHistory(
  * Fetch HTML content from a document URL.
  *
  * Enforces {@link isAllowedUrl} on the initial URL and on every redirect hop
- * (manual redirect handling, max {@link MAX_DOCUMENT_REDIRECTS} hops).
+ * (manual redirect handling, max {@link MAX_REDIRECTS} hops).
  */
 export async function getDocumentContent(
   url: string,
@@ -500,60 +563,31 @@ export async function fetchDocument(
   const combinedSignal = withTimeoutSignal(controller.signal, signal);
 
   try {
-    let currentUrl = url;
-
-    for (let redirects = 0; ; redirects++) {
-      // A redirect target must never receive the original resource's validator.
-      const validator = redirects === 0 ? previous?.etag : undefined;
-      const response = await risFetch(currentUrl, {
-        ...(validator ? { headers: { 'If-None-Match': validator } } : {}),
-        method: 'GET',
-        redirect: 'manual',
-        signal: combinedSignal,
-      });
-
-      if (REDIRECT_STATUS_CODES.has(response.status)) {
-        void response.body?.cancel().catch(() => undefined);
-
-        if (redirects >= MAX_DOCUMENT_REDIRECTS) {
-          throw new RISAPIError(
-            `Too many redirects fetching document (max ${MAX_DOCUMENT_REDIRECTS})`,
-            response.status,
-          );
-        }
-
-        const location = response.headers?.get('location')?.trim();
-        if (!location) {
-          throw new RISAPIError(
-            `HTTP error ${response.status} fetching document: redirect without Location header`,
-            response.status,
-          );
-        }
-
-        currentUrl = resolveAllowedRedirectUrl(location, currentUrl, response.status);
-        continue;
-      }
-
-      if (response.status === 304 && validator) {
-        const tag = response.headers.get('etag');
-        if (tag && tag !== validator) throw new RISAPIError('Unexpected ETag on 304', 304);
-        return { html: null, policy: cachePolicy(response.headers, previous) };
-      }
-
-      if (!response.ok) {
-        const text = await response.text();
-        throw new RISAPIError(
-          `HTTP error ${response.status} fetching document: ${text}`,
-          response.status,
-        );
-      }
-
-      const policy = cachePolicy(response.headers);
-      // The final representation cannot establish freshness of the redirect chain.
-      if (redirects || response.status !== 200)
-        return { html: await response.text(), policy: { noStore: policy.noStore, freshUntil: 0 } };
-      return { html: await response.text(), policy };
+    const validator = previous?.etag;
+    const { response, text, redirected } = await fetchText(
+      url,
+      combinedSignal,
+      'document',
+      validator,
+    );
+    if (response.status === 304 && validator && !redirected) {
+      const tag = response.headers.get('etag');
+      if (tag && tag !== validator) throw new RISAPIError('Unexpected ETag on 304', 304);
+      return { html: null, policy: cachePolicy(response.headers, previous) };
     }
+
+    if (!response.ok) {
+      throw new RISAPIError(
+        `HTTP error ${response.status} fetching document: ${text}`,
+        response.status,
+      );
+    }
+
+    const policy = cachePolicy(response.headers);
+    // The final representation cannot establish freshness of the redirect chain.
+    if (redirected || response.status !== 200)
+      return { html: text, policy: { noStore: policy.noStore, freshUntil: 0 } };
+    return { html: text, policy };
   } catch (e) {
     // See requestOnce: only the signals distinguish a cancellation from a timeout.
     if (signal?.aborted) {

@@ -646,6 +646,32 @@ registerRisTools(server, {
   use these categories to exclude RIS outages from billing.
 - `UNCOUNTED_TOOLS` lists app-only helpers (`ris_dokument_abschnitt`) a host should not bill again.
 
+### RIS access limits
+
+The [RIS technical conditions](https://www.ris.bka.gv.at/UI/Ogd.aspx) specify a maximum
+of 0.5 requests per second and prohibit parallel connections. One queue per server process
+covers all HTTP users, stdio and library registrations in that process. The client waits
+at least two seconds after each response finishes or fails. Retries, redirects, validation
+requests and fallback searches each take their own turn. Cache hits skip the queue.
+Ten uncached documents take at least 18 seconds plus transfer time.
+
+The queue holds up to 12 requests behind the active one. If it fills, new downloads
+fail with a rate-limit error. During a provider pause, requests fail locally and
+preserve the upstream status for 5xx outages. A 429 without a usable
+`Retry-After` pauses downloads for one minute. A document lookup stops on 429.
+The client sends `Connection: close` and identifies itself as `ris-mcp-ts/<version>`
+with a link to this repository. Custom fetch hooks must preserve manual redirect handling
+and issue only one request per call.
+
+Run a single upstream worker or coordinate requests across processes, replicas and
+other applications sharing the same outbound address. Local limits reset on restart.
+The RIS FAQ lists access times under its guidance on bulk downloads and technical
+limits (20:00–05:00 Vienna time, weekends or Austrian public holidays).
+Notify `ris.it@bka.gv.at` for use beyond
+small amounts comparable to manual retrieval. Confirm the applicable hours with
+the operator before running a shared interactive service around the clock.
+The software does not enforce operating hours or send notifications.
+
 ### Caching and parallel calls
 
 A single call to `registerRisTools` creates a registration with its own caches and pending requests.
@@ -658,6 +684,7 @@ The bundled HTTP server trusts one proxy hop. Older clients receive a session. M
 uses stateless HTTP, so readers behind the same proxy or hosted connector can share one IP
 or IPv6 subnet. The server allows four times the session capacity for these networks.
 Only an authenticated host can reliably assign a separate allowance to each reader.
+The following internal quotas are subject to the stricter shared RIS limit above.
 
 | HTTP scope | MCP requests per minute | RIS fetches per rolling 60 seconds | Cached documents | Cached text characters |
 | --- | ---: | ---: | ---: | ---: |
@@ -675,7 +702,8 @@ Tool and resource lists stay fixed, so the server declares `listChanged: false` 
 inputs so a number paired with an explicit URL has its own cache entry. On stdio each connection
 has its own registration and the HTTP rate limits do not apply.
 
-- Four document loads can run at once per registration across batches, single calls and viewer misses.
+- Four document loads per registration can be in progress across batches, single calls and viewer misses.
+  Their network requests still run one at a time across the process.
   Identical pending lookups share a request. Cancelling one caller leaves the others running.
 - A batch of ten can require 30 fetches before retries and redirects. Cache hits cost no fetches.
   If the budget runs out, the batch retains successful items and reports errors for any remaining

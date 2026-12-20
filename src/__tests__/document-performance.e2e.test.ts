@@ -239,8 +239,8 @@ describe('document cache and validators', () => {
     const { client } = await session(fetch);
     await client.callTool(byUrl);
     await client.callTool(byUrl);
-    expect(fetch.mock.calls[1][1].headers).toEqual({ 'If-None-Match': '"old"' });
-    expect(fetch.mock.calls[2][1].headers).toBeUndefined();
+    expect(new Headers(fetch.mock.calls[1][1].headers).get('if-none-match')).toBe('"old"');
+    expect(new Headers(fetch.mock.calls[2][1].headers).has('if-none-match')).toBe(false);
     await client.callTool(byUrl);
     expect(fetch).toHaveBeenCalledTimes(4);
   });
@@ -255,7 +255,7 @@ describe('document cache and validators', () => {
       .mockResolvedValueOnce(fresh('Server B'));
     const b = await session(fetch, cache);
     expect((await b.client.callTool(byUrl)).isError).toBe(true);
-    expect(fetch.mock.calls[0][1].headers).toBeUndefined();
+    expect(new Headers(fetch.mock.calls[0][1].headers).has('if-none-match')).toBe(false);
     expect((await b.client.callTool(byUrl)).structuredContent).toMatchObject({
       text: expect.stringContaining('Server B'),
     });
@@ -401,7 +401,7 @@ it.each([
   await client.callTool(open);
   await client.callTool(open);
   expect(fetch).toHaveBeenCalledTimes(2);
-  expect(fetch.mock.calls[1][1].headers).toBeUndefined();
+  expect(new Headers(fetch.mock.calls[1][1].headers).has('if-none-match')).toBe(false);
 });
 
 it('preserves ordered lookup errors when the fallback returns no matching records', async () => {
