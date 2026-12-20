@@ -1,7 +1,7 @@
 version: 2
 
 updates:
-  - package-ecosystem: pnpm
+  - package-ecosystem: npm # Dependabot uses the npm ecosystem for pnpm lockfiles.
     directory: /
     schedule:
       interval: weekly
