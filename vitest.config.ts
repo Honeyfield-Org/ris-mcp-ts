@@ -2,6 +2,7 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    setupFiles: ["./src/__tests__/offline-setup.ts"],
     // ui/** belongs to vitest.ui.config.ts — it needs a DOM environment, which
     // this project deliberately does not provide. tests/host-sim/** belongs to
     // playwright.host.config.ts; its *.spec.ts files match vitest's default

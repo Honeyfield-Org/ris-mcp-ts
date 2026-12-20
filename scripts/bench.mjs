@@ -1,12 +1,18 @@
 /** Offline MCP benchmark. Use deterministic inputs and count actual fetches. */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mock } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { McpServer } from '@modelcontextprotocol/server';
 
 import { createRisStats, registerRisTools } from '../src/library.ts';
+import { risScheduler } from '../src/ris-scheduler.ts';
+
+// The fixture fetch below never opens a connection. Measure the caching and
+// rendering work without spending two seconds between in-memory responses.
+mock.method(risScheduler, 'run', (_signal, send) => send());
 
 const body = readFileSync(
   new URL('../src/__tests__/fixtures/gf-dsg-excerpt.html', import.meta.url),

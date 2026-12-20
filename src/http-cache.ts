@@ -51,6 +51,10 @@ export class SearchCache {
     return this.pages.get(url);
   }
 
+  delete(url: string): void {
+    this.pages.delete(url);
+  }
+
   update(url: string, body: string, response: Response, previous?: CachePolicy): void {
     this.pages.delete(url);
     if (

@@ -117,6 +117,13 @@ export async function loadDocument(
         citation: {},
         dokument_url: directResult.url,
       };
+    } else if (directResult.statusCode === 429) {
+      // Trying a second endpoint would put more pressure on the same provider.
+      return {
+        success: false,
+        kind: directResult.kind,
+        error: '**Fehler:** Das RIS-Abruflimit ist erreicht. Bitte später erneut versuchen.',
+      };
     } else {
       // Direct fetch failed - fallback to search API. Routing (endpoint +
       // Applikation) comes from the shared registry in client.ts so it stays
