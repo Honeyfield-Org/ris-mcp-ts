@@ -5,12 +5,9 @@
  * entry point to register them all on the MCP server.
  */
 
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 
-import { type DocumentCache } from '../document-cache.js';
-import { DocumentService } from '../document-service.js';
-import type { RisStats } from '../fetch-context.js';
-import { registerRisTools, type RisToolOptions } from '../library.js';
+import type { DocumentService } from '../document-service.js';
 import { registerWidgetResources } from '../widgets.js';
 
 import { registerBezirkeTool } from './bezirke.js';
@@ -28,25 +25,9 @@ import { registerRegierungsvorlagenTool } from './regierungsvorlagen.js';
 import { registerSonstigeTool } from './sonstige.js';
 import { registerVerordnungenTool } from './verordnungen.js';
 
-/**
- * Register all 14 RIS tools and the widget resources they reference, with the
- * CC BY 4.0 attribution and the legal notice (see `library.ts`).
- *
- * The document cache gets the lifetime of the server it belongs to: one per
- * session on HTTP, where `http.ts` builds a fresh `McpServer` per session, and
- * one per process on stdio, where `server.ts` builds exactly one.
- */
-export function registerAllTools(server: McpServer, options?: RisToolOptions): void {
-  registerRisTools(server, options);
-}
-
-/** Registers the tools on `server` with `documentCache`; `library.ts` passes its proxy. */
-export function registerToolsOn(
-  server: McpServer,
-  documentCache: DocumentCache,
-  stats: RisStats,
-): void {
-  const documents = new DocumentService(documentCache, stats);
+// The caller supplies the document service so per-request servers can share
+// the viewer snapshots, pending reads and four download slots of one host.
+export function registerToolsOn(server: McpServer, documents: DocumentService): void {
   registerWidgetResources(server);
 
   registerBundesrechtTool(server);

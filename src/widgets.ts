@@ -12,7 +12,7 @@ import {
   registerAppResource,
   type McpUiAppResourceConfig,
 } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 
 import { TREFFERLISTE_HTML } from './generated/trefferliste-html.js';
 import { VIEWER_HTML } from './generated/viewer-html.js';
@@ -129,11 +129,14 @@ const WIDGET_CSP_CHATGPT = {
  * of them ends up applying the identical rules. No `domain`: omitting it is
  * verified safe, and a wrong value stops the widget rendering at all.
  */
-function widgetResourceConfig(description: string): McpUiAppResourceConfig {
+function widgetResourceConfig(description: string, fullscreen = false): McpUiAppResourceConfig {
   return {
     description,
     _meta: {
-      ui: { csp: WIDGET_CSP },
+      ui: {
+        csp: WIDGET_CSP,
+        ...(fullscreen && { availableDisplayModes: ['inline', 'fullscreen'] }),
+      },
       'openai/widgetCSP': WIDGET_CSP_CHATGPT,
     },
   };
@@ -145,6 +148,7 @@ const SEARCH_WIDGET_RESOURCE_CONFIG = widgetResourceConfig(
 
 const VIEWER_WIDGET_RESOURCE_CONFIG = widgetResourceConfig(
   'Reader for a single RIS document, with an outline and lazily loaded sections',
+  true,
 );
 
 /**

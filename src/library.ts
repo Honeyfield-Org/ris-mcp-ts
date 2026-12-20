@@ -14,11 +14,11 @@
  * carries its kind under {@link RIS_ERROR_META_KEY}.
  */
 
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import type { CallToolResult, McpServer, ServerContext } from '@modelcontextprotocol/server';
 
 import { ATTRIBUTION, ATTRIBUTION_BLOCK, LEGAL_NOTICE } from './attribution.js';
 import { createDocumentCache, type DocumentCache } from './document-cache.js';
+import { DocumentService } from './document-service.js';
 import {
   createFetchContext,
   fetchContext,
@@ -62,13 +62,15 @@ export const UNCOUNTED_TOOLS = ['ris_dokument_abschnitt'] as const;
 
 const UNCOUNTED: ReadonlySet<string> = new Set(UNCOUNTED_TOOLS);
 
-export type ToolHandler = (args: unknown, extra: unknown) => Promise<CallToolResult>;
+export type ToolHandler = (args: unknown, ctx: ServerContext) => Promise<CallToolResult>;
 
 export interface RisToolOptions {
   fetch?: FetchLike;
   stats?: RisStats;
   wrapHandler?: (toolName: string, handler: ToolHandler) => ToolHandler;
   documentCache?: DocumentCache;
+  /** Use exact inputs in a shared public cache. Aliases are for single-user registrations. */
+  viewerKeys?: 'exact' | 'aliases';
 }
 
 interface ToolConfig {
@@ -113,27 +115,44 @@ export function withAttribution(
 
 /** Registers all RIS tools and their widget resources on `server`. */
 export function registerRisTools(server: McpServer, options: RisToolOptions = {}): void {
+  createRisToolRegistration(options)(server);
+}
+
+/**
+ * Reuse one registration across SDK v2's per-request servers for a single
+ * principal. Never share it across hosts with different upstream credentials.
+ */
+export function createRisToolRegistration(
+  options: RisToolOptions = {},
+): (server: McpServer) => void {
   const context = createFetchContext(options.fetch, options.stats);
-  const register = server.registerTool.bind(server) as (
-    name: string,
-    config: ToolConfig,
-    handler: ToolHandler,
-  ) => unknown;
-  const proxy = new Proxy(server, {
-    get(target, prop, receiver): unknown {
-      if (prop !== 'registerTool') return Reflect.get(target, prop, receiver);
-      return (name: string, config: ToolConfig, handler: ToolHandler): unknown => {
-        const base: ToolHandler = (args, extra) =>
-          fetchContext.run(context, async () =>
-            withAttribution(await handler(args, extra), { textBlock: !UNCOUNTED.has(name) }),
-          );
-        const wrapped = options.wrapHandler ? options.wrapHandler(name, base) : base;
-        const description = config.description
-          ? `${config.description}\n\n${LEGAL_NOTICE}`
-          : LEGAL_NOTICE;
-        return register(name, { ...config, description }, wrapped);
-      };
-    },
-  });
-  registerToolsOn(proxy, options.documentCache ?? createDocumentCache(), context.stats);
+  const documents = new DocumentService(
+    options.documentCache ?? createDocumentCache(),
+    context.stats,
+    options.viewerKeys,
+  );
+  return (server) => {
+    const register = server.registerTool.bind(server) as (
+      name: string,
+      config: ToolConfig,
+      handler: ToolHandler,
+    ) => unknown;
+    const proxy = new Proxy(server, {
+      get(target, prop, receiver): unknown {
+        if (prop !== 'registerTool') return Reflect.get(target, prop, receiver);
+        return (name: string, config: ToolConfig, handler: ToolHandler): unknown => {
+          const base: ToolHandler = (args, ctx) =>
+            fetchContext.run(context, async () =>
+              withAttribution(await handler(args, ctx), { textBlock: !UNCOUNTED.has(name) }),
+            );
+          const wrapped = options.wrapHandler ? options.wrapHandler(name, base) : base;
+          const description = config.description
+            ? `${config.description}\n\n${LEGAL_NOTICE}`
+            : LEGAL_NOTICE;
+          return register(name, { ...config, description }, wrapped);
+        };
+      },
+    });
+    registerToolsOn(proxy, documents);
+  };
 }

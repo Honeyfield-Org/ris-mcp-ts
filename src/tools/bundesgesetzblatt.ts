@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchBundesrecht } from '../client.js';
@@ -32,7 +32,7 @@ Contains official publications of federal laws, ordinances, and treaties.
 Example queries:
   - bgblnummer="120", jahrgang="2023", teil="1" -> Find specific gazette
   - suchworte="Klimaschutz" -> Full-text search in gazettes`,
-      inputSchema: {
+      inputSchema: z.object({
         bgblnummer: z.string().max(100).optional().describe('Gazette number (e.g., "120")'),
         teil: z
           .enum(['1', '2', '3'])
@@ -53,12 +53,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         bgblnummer,
         teil,
@@ -93,7 +93,7 @@ Example queries:
         searchBundesrecht,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_bundesgesetzblatt', args),
       );
     },

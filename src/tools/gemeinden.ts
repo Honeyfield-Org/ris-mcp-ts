@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchGemeinden } from '../client.js';
@@ -38,7 +38,7 @@ Example queries:
   - bundesland="Tirol", titel="Gebuehrenordnung"
   - applikation="Gr", index="Baurecht"
   - applikation="GrA", bezirk="Bregenz"`,
-      inputSchema: {
+      inputSchema: z.object({
         suchworte: z.string().max(1000).optional().describe('Full-text search terms'),
         titel: z.string().max(500).optional().describe('Search in titles'),
         bundesland: z
@@ -111,12 +111,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         suchworte,
         titel,
@@ -198,7 +198,7 @@ Example queries:
         searchGemeinden,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_gemeinden', args),
       );
     },

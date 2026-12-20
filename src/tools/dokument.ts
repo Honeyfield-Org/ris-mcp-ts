@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import type { DocumentService } from '../document-service.js';
@@ -39,7 +39,7 @@ export function registerDokumentTool(server: McpServer, documents: DocumentServi
 Use this after searching to load the complete text of a specific law or decision.
 
 Note: For long documents, content may be truncated. Use specific searches to narrow down.`,
-      inputSchema: {
+      inputSchema: z.object({
         dokumentnummer: z
           .string()
           .optional()
@@ -49,23 +49,23 @@ Note: For long documents, content may be truncated. Use specific searches to nar
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
+      }),
       // The structured payload carries the document text itself, byte for byte
       // the same string as the text block below. That is what makes declaring it
       // safe: a client that renders `structuredContent` in place of the text
       // block — the v1.3.0 finding — shows the same document rather than a
       // handful of metadata fields. See DocumentOutputShape.
-      outputSchema: DocumentOutputShape,
+      outputSchema: z.object(DocumentOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: VIEWER_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const { dokumentnummer, url: inputUrl, response_format } = args;
 
       try {
         const loaded = await documents.load(
           { dokumentnummer, url: inputUrl, responseFormat: response_format },
-          extra.signal,
+          ctx.mcpReq.signal,
         );
 
         if (!loaded.success) {
@@ -105,6 +105,9 @@ Note: For long documents, content may be truncated. Use specific searches to nar
           // input to a widget.
           structuredContent: {
             ...(dokumentnummer === undefined ? {} : { dokumentnummer }),
+            // Echo the resolution path only when the two identifiers coexist.
+            // A resolved source_url alone does not mean the caller supplied it.
+            ...(dokumentnummer && inputUrl ? { via_url: true } : {}),
             text: result,
             total_length: text.length,
             ...(outline === undefined ? {} : { outline }),
@@ -114,7 +117,7 @@ Note: For long documents, content may be truncated. Use specific searches to nar
       } catch (e) {
         // A cancelled call has no reader left for a German error message; let the
         // abort propagate so the SDK drops the request.
-        if (extra.signal.aborted) {
+        if (ctx.mcpReq.signal.aborted) {
           throw e;
         }
         return createRisErrorResponse(e);

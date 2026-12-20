@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchBundesrecht } from '../client.js';
@@ -100,7 +100,7 @@ Example queries:
   - titel="B-VG", paragraph="7", abschnitt_typ="Artikel" -> Article-based laws
   - titel="ABGB", fassung_vom="2015-01-01" -> Consolidated version as of a date
   - applikation="Begut" -> Search draft legislation`,
-      inputSchema: {
+      inputSchema: z.object({
         suchworte: z
           .string()
           .max(1000)
@@ -133,15 +133,15 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       // `destructiveHint` is redundant per spec once `readOnlyHint` is true, but
       // OpenAI lists it as a required annotation for app submissions — all 12
       // tools carry it deliberately; do not drop it as noise.
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         suchworte,
         titel,
@@ -177,7 +177,7 @@ Example queries:
         searchBundesrecht,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_bundesrecht', args),
       );
     },
