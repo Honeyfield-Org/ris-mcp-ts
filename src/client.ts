@@ -286,6 +286,13 @@ async function fetchHop(
     return { response, text: await response.text() };
   });
   if (!result) {
+    const status = risScheduler.cooldownStatus;
+    if (status !== undefined && status >= 500) {
+      throw new RISAPIError(
+        'Das RIS ist vorübergehend nicht verfügbar. Bitte später erneut versuchen.',
+        status,
+      );
+    }
     throw new RISAPIError('Das RIS-Abruflimit ist erreicht. Bitte später erneut versuchen.', 429);
   }
   return result;
@@ -430,7 +437,8 @@ async function searchWithRetry(
   try {
     return await requestOnce(urlString, endpoint, timeout, signal);
   } catch (e) {
-    if (!isTransientError(e)) {
+    // Keep the original upstream error if the provider has suspended retries.
+    if (!isTransientError(e) || risScheduler.cooldownStatus !== undefined) {
       throw e;
     }
     // A cancelled request is not a transient upstream error: `delay` rejects

@@ -31,7 +31,7 @@ generated sources are never stale; you rarely call it by hand.
 ## Testing
 
 ```bash
-pnpm test                # Server unit tests (1235 tests, 27 files) — node env
+pnpm test                # Server unit tests (1236 tests, 27 files) — node env
 pnpm run test:ui         # Widget tests under ui/ (456 tests, 10 files) — jsdom env
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report

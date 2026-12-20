@@ -655,8 +655,9 @@ at least two seconds after each response finishes or fails. Retries, redirects, 
 requests and fallback searches each take their own turn. Cache hits skip the queue.
 Ten uncached documents take at least 18 seconds plus transfer time.
 
-The queue holds up to 12 requests behind the active one. If it fills or the provider
-requests a pause, new downloads fail with a rate-limit error. A 429 without a usable
+The queue holds up to 12 requests behind the active one. If it fills, new downloads
+fail with a rate-limit error. During a provider pause, requests fail locally and
+preserve the upstream status for 5xx outages. A 429 without a usable
 `Retry-After` pauses downloads for one minute. A document lookup stops on 429.
 The client sends `Connection: close` and identifies itself as `ris-mcp-ts/<version>`
 with a link to this repository. Custom fetch hooks must preserve manual redirect handling
@@ -664,8 +665,9 @@ and issue only one request per call.
 
 Run a single upstream worker or coordinate requests across processes, replicas and
 other applications sharing the same outbound address. Local limits reset on restart.
-The RIS FAQ also specifies times for larger downloads (20:00–05:00 Vienna time,
-weekends or Austrian public holidays). Notify `ris.it@bka.gv.at` for use beyond
+The RIS FAQ lists access times under its guidance on bulk downloads and technical
+limits (20:00–05:00 Vienna time, weekends or Austrian public holidays).
+Notify `ris.it@bka.gv.at` for use beyond
 small amounts comparable to manual retrieval. Confirm the applicable hours with
 the operator before running a shared interactive service around the clock.
 The software does not enforce operating hours or send notifications.

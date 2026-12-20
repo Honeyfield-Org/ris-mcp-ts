@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { getDocumentContent, searchBundesrecht } from '../client.js';
 import { loadDocument } from '../document-loader.js';
 import { createFetchContext, fetchContext } from '../fetch-context.js';
+import { risErrorKind } from '../helpers.js';
 
 vi.unmock('../ris-scheduler.js');
 
@@ -154,6 +155,41 @@ describe('shared RIS provider limit', () => {
       expect(await Promise.all(pending)).toHaveLength(13);
       expect(context.stats.upstreamRequests).toBe(14);
     });
+  });
+
+  it('preserves a 503 with Retry-After for the caller and reports the outage across registrations', async () => {
+    const first = createFetchContext(
+      async () =>
+        new Response('maintenance detail', { status: 503, headers: { 'Retry-After': '8' } }),
+    );
+    const other = createFetchContext(async () => new Response('{}'));
+    const original = fetchContext
+      .run(first, () => searchBundesrecht({}))
+      .catch((error: unknown) => error);
+    const queued = fetchContext
+      .run(other, () => getDocumentContent(url))
+      .catch((error: unknown) => error);
+    await advance(500);
+    const error = await original;
+    expect(error).toMatchObject({
+      statusCode: 503,
+      message: expect.stringContaining('maintenance detail'),
+    });
+    expect(risErrorKind(error)).toBe('upstream');
+    const blocked = await queued;
+    expect(blocked).toMatchObject({
+      statusCode: 503,
+      message: expect.not.stringContaining('maintenance detail'),
+    });
+    expect(risErrorKind(blocked)).toBe('upstream');
+    await expect(fetchContext.run(other, () => searchBundesrecht({}))).rejects.toMatchObject({
+      statusCode: 503,
+    });
+    expect(first.stats.upstreamRequests).toBe(1);
+    expect(other.stats.upstreamRequests).toBe(0);
+    await advance(7_500);
+    await fetchContext.run(other, () => searchBundesrecht({}));
+    expect(other.stats.upstreamRequests).toBe(1);
   });
 
   it.each(['seconds', 'date', 'absent'])(

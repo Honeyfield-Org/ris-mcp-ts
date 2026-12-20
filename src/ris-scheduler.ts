@@ -25,7 +25,14 @@ class RisScheduler {
   private active = false;
   private readonly queue = new Set<() => void>();
   private nextStart = 0;
-  private retryAfter = 0;
+  // Share the status, never an upstream body belonging to another caller.
+  private cooldown?: { until: number; status: number };
+
+  get cooldownStatus(): number | undefined {
+    return this.cooldown && performance.now() < this.cooldown.until
+      ? this.cooldown.status
+      : undefined;
+  }
 
   /** Apply a provider cooldown to queued calls as well as future callers. */
   observe(response: Response): void {
@@ -36,13 +43,13 @@ class RisScheduler {
       const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
       if (Number.isFinite(delay) && delay >= 0) ms = delay;
     }
-    if (ms > 0) this.retryAfter = performance.now() + ms;
+    if (ms > 0) this.cooldown = { until: performance.now() + ms, status: response.status };
   }
 
   /** Undefined means backpressure. Never dispatch or charge a refused call. */
   async run<T>(signal: AbortSignal, send: () => Promise<T>): Promise<T | undefined> {
     signal.throwIfAborted();
-    if (this.queue.size >= MAX_WAITING || performance.now() < this.retryAfter) return;
+    if (this.queue.size >= MAX_WAITING || this.cooldownStatus !== undefined) return;
     if (this.active) {
       await new Promise<void>((resolve, reject) => {
         const wake = (): void => {
@@ -60,7 +67,7 @@ class RisScheduler {
     this.active = true;
     try {
       signal.throwIfAborted();
-      if (performance.now() < this.retryAfter) return;
+      if (this.cooldownStatus !== undefined) return;
       // Recheck the monotonic deadline: timers can fire slightly early.
       while (performance.now() < this.nextStart) {
         await wait(this.nextStart - performance.now(), signal);
