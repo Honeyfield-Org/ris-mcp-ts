@@ -18,13 +18,13 @@ jobs:
         node-version: [20, 22]
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v5
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: pnpm
@@ -32,9 +32,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # Static checks run individually so the test suite runs only once — via
-      # test:coverage below — instead of twice (pnpm run check already includes
-      # the tests).
+      # Run the server suite once per Node version, with coverage.
       - name: Typecheck
         run: pnpm run typecheck
 
@@ -46,6 +44,11 @@ jobs:
 
       - name: Test with coverage
         run: pnpm run test:coverage
+
+      # jsdom 30 requires Node 22.22.2 or newer in this matrix.
+      - name: Test widgets
+        if: matrix.node-version == 22
+        run: pnpm run test:ui
 
       - name: Build
         run: pnpm run build

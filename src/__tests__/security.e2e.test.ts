@@ -7,16 +7,16 @@
  * 3. Enum restrictions: z.enum() on applikation/gericht parameters
  */
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 
-import { server } from '../server.js';
+import { createServer } from '../server.js';
 
 // =============================================================================
 // Setup: MCP Client connected to server via InMemoryTransport
 // =============================================================================
 
+const server = createServer();
 let client: Client;
 let clientTransport: InMemoryTransport;
 let serverTransport: InMemoryTransport;
@@ -361,33 +361,18 @@ describe('SSRF protection on search-derived content URL', () => {
 // 2. String Max-Length Tests
 // =============================================================================
 
-/**
- * The "accept" cases below prove that a value passes schema validation, so the
- * call reaches the RIS client. Stub the search API with an empty result (not an
- * error, see DECISIONS.md) so they stay offline and deterministic.
- */
-function stubEmptySearch(): ReturnType<typeof vi.fn> {
-  const mockFetch = vi.fn(() =>
-    Promise.resolve({
-      ok: true,
-      text: () =>
-        Promise.resolve(JSON.stringify({ OgdSearchResult: { OgdDocumentResults: { Hits: 0 } } })),
-    }),
+// Valid inputs reach the search API. An empty result is a successful response.
+function stubEmptySearch(): () => void {
+  const body = { OgdSearchResult: { OgdDocumentResults: { Hits: 0 } } };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => Response.json(body)),
   );
-  vi.stubGlobal('fetch', mockFetch);
-  return mockFetch;
+  return () => vi.unstubAllGlobals();
 }
 
 describe('String max-length validation', () => {
-  let mockFetch: ReturnType<typeof vi.fn>;
-
-  beforeEach(() => {
-    mockFetch = stubEmptySearch();
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
+  beforeEach(stubEmptySearch);
 
   const longString = 'x'.repeat(1001);
 
@@ -460,9 +445,8 @@ describe('String max-length validation', () => {
       arguments: { suchworte: 'x'.repeat(1000) },
     });
 
-    // Passed validation and reached the (stubbed) RIS API
     expect(result.isError).not.toBe(true);
-    expect(mockFetch).toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -471,15 +455,7 @@ describe('String max-length validation', () => {
 // =============================================================================
 
 describe('Enum restrictions on applikation and gericht', () => {
-  let mockFetch: ReturnType<typeof vi.fn>;
-
-  beforeEach(() => {
-    mockFetch = stubEmptySearch();
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
+  beforeEach(stubEmptySearch);
 
   it('should reject invalid applikation on ris_bundesrecht', async () => {
     const result = await client.callTool({
@@ -497,7 +473,7 @@ describe('Enum restrictions on applikation and gericht', () => {
     });
 
     expect(result.isError).not.toBe(true);
-    expect(mockFetch).toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('should reject invalid applikation on ris_landesrecht', async () => {
@@ -516,7 +492,7 @@ describe('Enum restrictions on applikation and gericht', () => {
     });
 
     expect(result.isError).not.toBe(true);
-    expect(mockFetch).toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('should reject invalid gerichtsbarkeit on ris_judikatur', async () => {
@@ -536,7 +512,7 @@ describe('Enum restrictions on applikation and gericht', () => {
     });
 
     expect(result.isError).not.toBe(true);
-    expect(mockFetch).toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('should reject arbitrary string as applikation probe attempt', async () => {

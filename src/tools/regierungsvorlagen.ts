@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchBundesrecht } from '../client.js';
@@ -33,7 +33,7 @@ Example queries:
   - suchworte="Klimaschutz" -> Full-text search in bills
   - einbringende_stelle="BMF (Bundesministerium für Finanzen)" -> Bills from Finance Ministry
   - beschlussdatum_von="2024-01-01", beschlussdatum_bis="2024-12-31" -> Bills from 2024`,
-      inputSchema: {
+      inputSchema: z.object({
         suchworte: z.string().max(1000).optional().describe('Full-text search terms'),
         titel: z.string().max(500).optional().describe('Search in bill titles'),
         beschlussdatum_von: DateSchema.optional().describe('Decision date from (YYYY-MM-DD)'),
@@ -82,12 +82,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" (default) or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         suchworte,
         titel,
@@ -136,7 +136,7 @@ Example queries:
         searchBundesrecht,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_regierungsvorlagen', args),
       );
     },

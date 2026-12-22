@@ -1,20 +1,19 @@
-/**
- * MCP Server for the Austrian RIS (Rechtsinformationssystem).
- *
- * This module provides an MCP server with tools for searching and retrieving
- * Austrian legal documents including federal laws, state laws, and court decisions.
- *
- * API Documentation: https://data.bka.gv.at/ris/api/v2.6/
- */
+import { McpServer } from '@modelcontextprotocol/server';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-
-import { registerAllTools } from './tools/index.js';
+import { registerRisTools } from './library.js';
 import { VERSION } from './version.js';
 
-export const server = new McpServer({
-  name: 'ris-mcp',
-  version: VERSION,
-});
-
-registerAllTools(server);
+export function createServer(register: (server: McpServer) => void = registerRisTools): McpServer {
+  // The tool and resource lists are fixed at registration and never change, so
+  // the server says so. McpServer would otherwise advertise `listChanged: true`,
+  // and on 2026-07-28 every `subscriptions/listen` would then hold an SSE stream
+  // open for a notification that cannot come. With the bits false the SDK's
+  // listen router honours nothing, acknowledges and completes the request at
+  // once. `resources.subscribe` and prompts are not declared at all.
+  const server = new McpServer(
+    { name: 'ris-mcp', version: VERSION },
+    { capabilities: { tools: { listChanged: false }, resources: { listChanged: false } } },
+  );
+  register(server);
+  return server;
+}

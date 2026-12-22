@@ -1,15 +1,16 @@
 /**
- * Tests for MCP server module exports.
+ * Tests for the MCP server factory.
  *
  * Note: Testing MCP tools directly is complex as they're registered on the server.
- * These tests verify the exported server instance and its configuration.
+ * These tests verify a freshly created server and its configuration.
  */
 
-import { describe, it, expect } from 'vitest';
+import { Client, InMemoryTransport, type Tool } from '@modelcontextprotocol/client';
+import { beforeAll, describe, it, expect } from 'vitest';
 
 import { RISAPIError, RISTimeoutError, RISParsingError } from '../client.js';
 import { FASSUNG_EXCLUDED_APPLIKATIONEN } from '../facets.js';
-import { server } from '../server.js';
+import { createServer } from '../server.js';
 import { buildBundesrechtParams as buildBundesrechtParamsReal } from '../tools/bundesrecht.js';
 import { buildJudikaturParams as buildJudikaturParamsReal } from '../tools/judikatur.js';
 import { buildLandesrechtParams as buildLandesrechtParamsReal } from '../tools/landesrecht.js';
@@ -18,9 +19,11 @@ import { buildLandesrechtParams as buildLandesrechtParamsReal } from '../tools/l
 // Server Instance Tests
 // =============================================================================
 
-describe('server export', () => {
-  it('should export a server instance', () => {
-    expect(server).toBeDefined();
+const server = createServer();
+
+describe('createServer', () => {
+  it('creates independent instances for per-request transports', () => {
+    expect(createServer()).not.toBe(server);
   });
 
   it('should be an MCP server instance', () => {
@@ -33,20 +36,33 @@ describe('server export', () => {
 // =============================================================================
 
 describe('registered tool metadata', () => {
-  // The MCP SDK stores registered tools in a private `_registeredTools` map
-  // keyed by tool name; each entry carries the title/description/annotations
-  // passed to registerTool(). Reaching into it lets us assert the metadata
-  // without wiring up a full transport + tools/list round-trip.
-  interface RegisteredToolMeta {
-    title?: string;
-    description?: string;
-    annotations?: { readOnlyHint?: boolean; openWorldHint?: boolean };
-    inputSchema?: { shape: Record<string, { description?: string }> };
-  }
+  // Check metadata as clients receive it, including v2's Zod-to-JSON conversion.
+  let registeredTools: Record<string, Tool>;
+  beforeAll(async () => {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'metadata-test', version: '1' });
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const { tools } = await client.listTools();
+      registeredTools = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 
-  const registeredTools = (
-    server as unknown as { _registeredTools: Record<string, RegisteredToolMeta> }
-  )._registeredTools;
+  function paramDescription(tool: Tool, name: string): string | undefined {
+    const schema = tool.inputSchema.properties?.[name];
+    if (
+      schema &&
+      typeof schema === 'object' &&
+      'description' in schema &&
+      typeof schema.description === 'string'
+    )
+      return schema.description;
+    return undefined;
+  }
 
   const expectedToolNames = [
     'ris_bundesrecht',
@@ -57,6 +73,7 @@ describe('registered tool metadata', () => {
     'ris_regierungsvorlagen',
     'ris_dokument',
     'ris_dokument_abschnitt',
+    'ris_dokumente',
     'ris_bezirke',
     'ris_gemeinden',
     'ris_sonstige',
@@ -64,8 +81,8 @@ describe('registered tool metadata', () => {
     'ris_verordnungen',
   ];
 
-  it('should register all 13 RIS tools', () => {
-    expect(Object.keys(registeredTools)).toHaveLength(13);
+  it('should register all 14 RIS tools', () => {
+    expect(Object.keys(registeredTools)).toHaveLength(14);
     for (const name of expectedToolNames) {
       expect(registeredTools).toHaveProperty(name);
     }
@@ -129,7 +146,7 @@ describe('registered tool metadata', () => {
   it.each(steeredToolNames)(
     'tool %s should repeat the ordering caveat on the suchworte parameter itself',
     (name) => {
-      const suchworte = collapse(registeredTools[name].inputSchema?.shape.suchworte.description);
+      const suchworte = collapse(paramDescription(registeredTools[name], 'suchworte'));
       expect(suchworte).toContain('alphabetically by law title, not by relevance');
       expect(suchworte).toContain('"titel" and/or "paragraph"');
     },
@@ -137,12 +154,12 @@ describe('registered tool metadata', () => {
 
   it('should carry the payload-cost hint on every search tool limit', () => {
     const withLimit = Object.entries(registeredTools).filter(([, tool]) =>
-      Boolean(tool.inputSchema?.shape.limit),
+      Boolean(tool.inputSchema.properties?.limit),
     );
 
     expect(withLimit).toHaveLength(11);
     for (const [name, tool] of withLimit) {
-      expect(tool.inputSchema?.shape.limit.description, name).toContain('payload budget');
+      expect(paramDescription(tool, 'limit'), name).toContain('payload budget');
     }
   });
 });

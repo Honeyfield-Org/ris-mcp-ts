@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchJudikatur } from '../client.js';
@@ -126,7 +126,7 @@ Example queries:
   - suchworte="Schadenersatz", gericht="OGH" -> Only Supreme Court (OGH) decisions
   - norm="1295 ABGB" -> Which decisions cite §1295 ABGB?
   - gerichtsbarkeit="Justiz", fachgebiet="Arbeitsrecht", sortierung="datum_ab" -> Newest labor-law decisions`,
-      inputSchema: {
+      inputSchema: z.object({
         suchworte: z.string().max(1000).optional().describe('Full-text search in decisions'),
         gerichtsbarkeit: JudikaturGerichtSchema.default('Justiz').describe(
           'Court system / data collection to search (maps to the RIS "Applikation"): "Justiz" (OGH/OLG/LG/BG, default), "Vfgh" (Constitutional), "Vwgh" (Administrative), "Bvwg", "Lvwg", "Dsk" (Data Protection), "AsylGH", "Normenliste", "Pvak", "Gbk", "Dok", plus historical (dissolved 2014, stock still searchable): "Verg", "Uvs", "Ubas", "Umse", "Bks"',
@@ -177,12 +177,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         suchworte,
         gerichtsbarkeit,
@@ -232,7 +232,7 @@ Example queries:
         searchJudikatur,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_judikatur', args),
       );
     },

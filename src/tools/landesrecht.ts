@@ -3,7 +3,7 @@
  */
 
 import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 import { searchLandesrecht } from '../client.js';
@@ -108,7 +108,7 @@ Example queries:
   - suchworte="Bauordnung", bundesland="Salzburg" -> Find state building law
   - titel="Bauordnung", bundesland="Wien", paragraph="1" -> Specific section
   - suchworte="Naturschutz", bundesland="Tirol", fassung_vom="2020-01-01" -> Version as of a date`,
-      inputSchema: {
+      inputSchema: z.object({
         suchworte: z
           .string()
           .max(1000)
@@ -146,12 +146,12 @@ Example queries:
           .enum(['markdown', 'json'])
           .default('markdown')
           .describe('"markdown" or "json"'),
-      },
-      outputSchema: SearchResultOutputShape,
+      }),
+      outputSchema: z.object(SearchResultOutputShape),
       annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: false },
       _meta: SEARCH_WIDGET_META,
     },
-    async (args, extra) => {
+    async (args, ctx) => {
       const {
         suchworte,
         titel,
@@ -193,7 +193,7 @@ Example queries:
         searchLandesrecht,
         params,
         response_format,
-        extra.signal,
+        ctx.mcpReq.signal,
         buildQueryEcho('ris_landesrecht', args),
       );
     },

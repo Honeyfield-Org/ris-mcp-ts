@@ -1,14 +1,13 @@
 /**
  * Tool registration barrel file.
  *
- * Imports all 13 tool registration functions and provides a single
+ * Imports all 14 tool registration functions and provides a single
  * entry point to register them all on the MCP server.
  */
 
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 
-import { type DocumentCache } from '../document-cache.js';
-import { registerRisTools } from '../library.js';
+import type { DocumentService } from '../document-service.js';
 import { registerWidgetResources } from '../widgets.js';
 
 import { registerBezirkeTool } from './bezirke.js';
@@ -16,6 +15,7 @@ import { registerBundesgesetzblattTool } from './bundesgesetzblatt.js';
 import { registerBundesrechtTool } from './bundesrecht.js';
 import { registerDokumentAbschnittTool } from './dokument-abschnitt.js';
 import { registerDokumentTool } from './dokument.js';
+import { registerDokumenteTool } from './dokumente.js';
 import { registerGemeindenTool } from './gemeinden.js';
 import { registerHistoryTool } from './history.js';
 import { registerJudikaturTool } from './judikatur.js';
@@ -25,20 +25,9 @@ import { registerRegierungsvorlagenTool } from './regierungsvorlagen.js';
 import { registerSonstigeTool } from './sonstige.js';
 import { registerVerordnungenTool } from './verordnungen.js';
 
-/**
- * Register all 13 RIS tools and the widget resources they reference, with the
- * CC BY 4.0 attribution and the legal notice (see `library.ts`).
- *
- * The document cache gets the lifetime of the server it belongs to: one per
- * session on HTTP, where `http.ts` builds a fresh `McpServer` per session, and
- * one per process on stdio, where `server.ts` builds exactly one.
- */
-export function registerAllTools(server: McpServer): void {
-  registerRisTools(server);
-}
-
-/** Registers the tools on `server` with `documentCache`; `library.ts` passes its proxy. */
-export function registerToolsOn(server: McpServer, documentCache: DocumentCache): void {
+// The caller supplies the document service so per-request servers can share
+// the viewer snapshots, pending reads and four download slots of one host.
+export function registerToolsOn(server: McpServer, documents: DocumentService): void {
   registerWidgetResources(server);
 
   registerBundesrechtTool(server);
@@ -47,8 +36,9 @@ export function registerToolsOn(server: McpServer, documentCache: DocumentCache)
   registerBundesgesetzblattTool(server);
   registerLandesgesetzblattTool(server);
   registerRegierungsvorlagenTool(server);
-  registerDokumentTool(server, documentCache);
-  registerDokumentAbschnittTool(server, documentCache);
+  registerDokumentTool(server, documents);
+  registerDokumentAbschnittTool(server, documents);
+  registerDokumenteTool(server, documents);
   registerBezirkeTool(server);
   registerGemeindenTool(server);
   registerSonstigeTool(server);

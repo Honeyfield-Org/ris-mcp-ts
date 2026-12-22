@@ -31,7 +31,7 @@ The server translates these natural language requests into structured API calls 
 
 ## Features
 
-- **13 specialized tools** covering all major RIS collections
+- **14 specialized tools** covering all major RIS collections
 - **Federal law** (ABGB, StGB, UGB, ...) and **state law** for all 9 provinces
 - **Court decisions** from 16 court types (Supreme Court, Constitutional Court, Administrative Court, ...)
 - **Law gazettes** — Federal (BGBl) and state (LGBl)
@@ -41,6 +41,14 @@ The server translates these natural language requests into structured API calls 
 - **Interactive result list** (MCP Apps) in hosts that support it — with a full text answer everywhere else
 - **Markdown and JSON** output formats
 - **Free and open** — uses Austria's Open Government Data API, no API key needed
+
+## Protocol compatibility
+
+Version 2 uses the [MCP TypeScript SDK v2](https://ts.sdk.modelcontextprotocol.io/v2/migration/support-2026-07-28.html)
+and MCP Apps v2. Both stdio and Streamable HTTP support the 2026-07-28 protocol
+and older clients that start with `initialize`. Existing client commands and
+the `/mcp` path stay the same. Reverse proxies must forward the MCP headers,
+including `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version`.
 
 ## Quick Start
 
@@ -154,6 +162,7 @@ npx -y ris-mcp-ts
 | `ris_landesgesetzblatt` | Search State Law Gazettes (LGBl) |
 | `ris_regierungsvorlagen` | Search government bills |
 | `ris_dokument` | Retrieve full document text by ID or URL |
+| `ris_dokumente` | Compare excerpts of up to ten documents by number |
 | `ris_dokument_abschnitt` | Return one section of an open document by character offset (feeds the document viewer widget) |
 | `ris_bezirke` | Search district authority announcements |
 | `ris_gemeinden` | Search municipal law and regulations |
@@ -410,6 +419,24 @@ At least one of `dokumentnummer` or `url` is required. Long documents are trunca
 </details>
 
 <details>
+<summary><strong>ris_dokumente</strong> — Compare Documents</summary>
+
+Pass one to ten document numbers from a search result.
+
+```json
+{ "dokumentnummern": ["NOR12017691", "NOR12017692", "NOR40198929"] }
+```
+
+The Markdown and structured responses each share a 25,000-character budget across the input positions.
+`structuredContent.documents` preserves order and duplicates. Each entry contains its `dokumentnummer`
+and `success`. Successful entries include `text`, `total_length`, `truncated` and, when it fits,
+`source_url`. Use `ris_dokument` to open a truncated document in the viewer.
+Failures include `error` and `kind`. A partial result is successful. If every lookup fails, the tool
+sets `isError` and retains each failure in the list.
+
+</details>
+
+<details>
 <summary><strong>ris_dokument_abschnitt</strong> — Document Section</summary>
 
 Return one section of a document already open in the RIS document viewer. Intended for the viewer widget, not for direct use — for the full text of a document use `ris_dokument`.
@@ -591,17 +618,23 @@ Self-hosters whose client accepts larger results can raise the budget with the
 
 ## Use as a Library
 
-Hosts that run their own MCP server (for example a metered gateway) can register the RIS tools without the
-bundled transports:
+**Breaking change for library hosts.** Version 2 requires a server from
+`@modelcontextprotocol/server` v2. Migrate the host and the RIS library together.
+Wrappers receive the SDK's `ServerContext`. Use `ctx.mcpReq.signal` for cancellation
+and `ctx.http?.authInfo` for HTTP authentication.
+
+Hosts that own their server can register the tools without the bundled transports.
 
 ```ts
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { registerRisTools, RIS_ERROR_META_KEY, UNCOUNTED_TOOLS } from 'ris-mcp-ts/library';
+import { McpServer } from '@modelcontextprotocol/server';
+import { createRisStats, registerRisTools, RIS_ERROR_META_KEY, UNCOUNTED_TOOLS } from 'ris-mcp-ts/library';
 
 const server = new McpServer({ name: 'my-host', version: '1.0.0' });
+const stats = createRisStats();
 registerRisTools(server, {
+  stats, // optional counters, readable after calls
   fetch: (url, init) => fetch(url, init), // every RIS request of a tool call goes through here (cache, rate limit)
-  wrapHandler: (toolName, handler) => async (args, extra) => handler(args, extra), // auth, quota, logging
+  wrapHandler: (toolName, handler) => async (args, ctx) => handler(args, ctx), // auth, quota, logging
   // documentCache: share one cache across per-request servers in stateless hosting
 });
 ```
@@ -609,14 +642,95 @@ registerRisTools(server, {
 - Every successful result carries the CC BY 4.0 attribution (text block and `structuredContent.attribution`);
   every tool description says that only the authentic RIS promulgations are legally binding.
 - Failed calls carry their kind in `result._meta[RIS_ERROR_META_KEY]`: `timeout`, `upstream` (RIS 5xx or network),
-  `client` (RIS 4xx), `parsing`, `validation` or `internal` — so a host can, e.g., not bill RIS outages.
+  `client` (RIS 4xx or the HTTP fetch limit), `parsing`, `validation` or `internal`. Hosts can
+  use these categories to exclude RIS outages from billing.
 - `UNCOUNTED_TOOLS` lists app-only helpers (`ris_dokument_abschnitt`) a host should not bill again.
+
+### RIS access limits
+
+The [RIS technical conditions](https://www.ris.bka.gv.at/UI/Ogd.aspx) specify a maximum
+of 0.5 requests per second and prohibit parallel connections. One queue per server process
+covers all HTTP users, stdio and library registrations in that process. The client waits
+at least two seconds after each response finishes or fails. Retries, redirects, validation
+requests and fallback searches each take their own turn. Cache hits skip the queue.
+Ten uncached documents take at least 18 seconds plus transfer time.
+
+The queue holds up to 12 requests behind the active one. If it fills, new downloads
+fail with a rate-limit error. During a provider pause, requests fail locally and
+preserve the upstream status for 5xx outages. A 429 without a usable
+`Retry-After` pauses downloads for one minute. A document lookup stops on 429.
+The client sends `Connection: close` and identifies itself as `ris-mcp-ts/<version>`
+with a link to this repository. Custom fetch hooks must preserve manual redirect handling
+and issue only one request per call.
+
+Run a single upstream worker or coordinate requests across processes, replicas and
+other applications sharing the same outbound address. Local limits reset on restart.
+The RIS FAQ lists access times under its guidance on bulk downloads and technical
+limits (20:00–05:00 Vienna time, weekends or Austrian public holidays).
+Notify `ris.it@bka.gv.at` for use beyond
+small amounts comparable to manual retrieval. Confirm the applicable hours with
+the operator before running a shared interactive service around the clock.
+The software does not enforce operating hours or send notifications.
+
+### Caching and parallel calls
+
+A single call to `registerRisTools` creates a registration with its own caches and pending requests.
+If your host uses a new server per HTTP request, keep one `createRisToolRegistration(options)`
+callback per authenticated principal and call it on each new server. This preserves paging,
+HTTP validators and concurrency limits. Keep registrations and injected document caches separate
+for users whose credentials or data differ. A supplied `wrapHandler` still runs on cache hits.
+
+The bundled HTTP server trusts one proxy hop. Older clients receive a session. MCP 2026-07-28
+uses stateless HTTP, so readers behind the same proxy or hosted connector can share one IP
+or IPv6 subnet. The server allows four times the session capacity for these networks.
+Only an authenticated host can reliably assign a separate allowance to each reader.
+The following internal quotas are subject to the stricter shared RIS limit above.
+
+| HTTP scope | MCP requests per minute | RIS fetches per rolling 60 seconds | Cached documents | Cached text characters |
+| --- | ---: | ---: | ---: | ---: |
+| Legacy session | 60 | 60 | 10 | 1,000,000 |
+| 2026-07-28 network | 240 | 240 | 40 | 4,000,000 |
+
+Across both protocols the HTTP server caches at most 100 million document characters.
+It keeps up to 100 legacy sessions and 100 network registrations. Removing a network registration
+leaves active calls and its rolling fetch allowance intact. The server tracks individual allowances
+for up to 10,000 networks. At capacity, additional networks share 240 RIS fetches per rolling minute.
+When a slot becomes available, each network carries its own recent fetches into its new allowance.
+
+Tool and resource lists stay fixed, so the server declares `listChanged: false` and completes
+`subscriptions/listen` requests immediately. The viewer repeats the exact lookup
+inputs so a number paired with an explicit URL has its own cache entry. On stdio each connection
+has its own registration and the HTTP rate limits do not apply.
+
+- Four document loads per registration can be in progress across batches, single calls and viewer misses.
+  Their network requests still run one at a time across the process.
+  Identical pending lookups share a request. Cancelling one caller leaves the others running.
+- A batch of ten can require 30 fetches before retries and redirects. Cache hits cost no fetches.
+  If the budget runs out, the batch retains successful items and reports errors for any remaining
+  downloads. Library hosts can enforce their own limits through the `fetch` hook.
+- The viewer keeps the original Markdown and offsets for up to ten minutes from the last successful open.
+  The default library and stdio cache holds ten documents or one million characters. Reopening renews the
+  paging window without extending HTTP freshness. Batch entries use spare capacity and are evicted
+  first. The cache skips batch entries that cannot fit alongside open viewer documents.
+  Custom caches can opt into batch writes via `setBatch(key, value, alias)` and implement
+  `delete(key)` to invalidate old snapshots when a viewer opens a `no-store` response. A batch
+  receiving `no-store` leaves the original text available for paging. JSON renderings stay out of this cache.
+- Explicit `max-age` allows reuse within the local limits. A stale response with an ETag can be
+  checked via `If-None-Match`. Without a usable validator a stale result requires a new download.
+  Search pages are limited to five entries of at most 50,000 characters each, with at most 60 seconds
+  of freshness. Responses marked `no-store` are never saved.
+- The Bundesrecht search tested on 2026-12-15 returned `Cache-Control: no-cache` and
+  `Pragma: no-cache` without an ETag. With these headers, each subsequent search needs a new
+  download. Simultaneous identical searches still share one request.
+- The optional stats object counts `upstreamRequests` (including retries and redirects), `joined`
+  (callers sharing pending work), `searchHits`, `documentHits`, `documentMisses` (loads started)
+  and `revalidated` (HTTP 304 responses).
 
 ## Development
 
 ### Prerequisites
 
-- Node.js >= 20.19.0 (required by the Vite 7 widget build)
+- Node.js >= 20.19.0 for the server and build. For the full checks including jsdom 30, use Node 22.22.2+ on the 22.x line, 24.15+ on the 24.x line, or 26+.
 
 ### Setup
 
@@ -637,6 +751,7 @@ pnpm run build
 | `pnpm test` | Run the server tests |
 | `pnpm run test:ui` | Run the widget tests (jsdom) |
 | `pnpm run gen:ui` | Build the widget bundle into `src/generated/` (runs automatically before dev/test/typecheck) |
+| `pnpm run bench` | Offline MCP timing and fetch counts with fixed HTML and simulated latency |
 | `pnpm run check` | Typecheck + lint + format check + both test suites |
 | `pnpm run inspect` | Launch MCP Inspector for manual testing |
 

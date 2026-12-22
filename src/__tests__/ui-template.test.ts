@@ -37,6 +37,9 @@ describe.each(BUNDLES)('generated widget template: %s', (_widget, html) => {
       'http://json-schema.org/draft-04/schema#',
       'http://json-schema.org/draft-07/schema#',
       'https://json-schema.org/draft/2020-12/schema',
+      // SDK v2 compares the schema dialect against these two identifiers.
+      'https://json-schema.org/draft/2019-09/schema',
+      'http://json-schema.org/draft/2019-09/schema',
       // Example value inside an ext-apps schema `.describe()` docstring.
       'https://*.example.com',
       // zod's IPv6 check, which parses `new URL("http://[…]")` to validate it.

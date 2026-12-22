@@ -1,14 +1,14 @@
 /**
  * Tests for the HTTP transport layer (src/http.ts).
  *
- * RED phase: These tests define the expected behavior of the Express-based
- * MCP HTTP server. They should FAIL until http.ts is implemented.
+ * These tests isolate Express middleware and legacy session management.
+ * protocols.e2e.test.ts covers both protocols using real SDK clients.
  */
 
 import crypto from 'node:crypto';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
+import { McpServer } from '@modelcontextprotocol/server';
 import request from 'supertest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -21,8 +21,9 @@ import {
   MAX_SESSIONS,
   sweepIdleSessions,
   registerSession,
+  createNetworkWindows,
 } from '../http.js';
-import { registerAllTools } from '../tools/index.js';
+import { registerToolsOn } from '../tools/index.js';
 
 // ---------------------------------------------------------------------------
 // Mocks — vi.mock calls are hoisted by vitest above all imports
@@ -32,14 +33,16 @@ const mockHandleRequest = vi.fn();
 const mockTransportClose = vi.fn();
 let capturedOnClose: (() => void) | undefined;
 
-vi.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
+vi.mock(import('@modelcontextprotocol/server'), async (importOriginal) => ({
+  ...(await importOriginal()),
   McpServer: vi.fn().mockImplementation(function () {
-    return { connect: vi.fn().mockResolvedValue(undefined) };
+    return { connect: vi.fn().mockResolvedValue(undefined), registerTool: vi.fn() };
   }),
 }));
 
-vi.mock('@modelcontextprotocol/sdk/server/streamableHttp.js', () => ({
-  StreamableHTTPServerTransport: vi.fn().mockImplementation(function () {
+vi.mock(import('@modelcontextprotocol/node'), async (importOriginal) => ({
+  ...(await importOriginal()),
+  NodeStreamableHTTPServerTransport: vi.fn().mockImplementation(function () {
     const transport = {
       handleRequest: mockHandleRequest,
       close: mockTransportClose,
@@ -62,7 +65,7 @@ vi.mock('@modelcontextprotocol/sdk/server/streamableHttp.js', () => ({
 }));
 
 vi.mock('../tools/index.js', () => ({
-  registerAllTools: vi.fn(),
+  registerToolsOn: vi.fn(),
 }));
 
 // =============================================================================
@@ -124,10 +127,10 @@ describe('HTTP transport (http.ts)', () => {
       await request(app).post('/mcp').send({ jsonrpc: '2.0', method: 'initialize', id: 1 });
 
       expect(McpServer).toHaveBeenCalled();
-      expect(StreamableHTTPServerTransport).toHaveBeenCalled();
+      expect(NodeStreamableHTTPServerTransport).toHaveBeenCalled();
     });
 
-    it('should call registerAllTools with the new server', async () => {
+    it('should call registerToolsOn with the new server', async () => {
       mockHandleRequest.mockImplementation(
         (_req: unknown, res: { writeHead: (code: number) => void; end: () => void }) => {
           res.writeHead(200);
@@ -137,7 +140,7 @@ describe('HTTP transport (http.ts)', () => {
 
       await request(app).post('/mcp').send({ jsonrpc: '2.0', method: 'initialize', id: 1 });
 
-      expect(registerAllTools).toHaveBeenCalled();
+      expect(registerToolsOn).toHaveBeenCalled();
     });
 
     it('should store the session in the sessions map', async () => {
@@ -589,7 +592,10 @@ describe('HTTP transport (http.ts)', () => {
 
       await request(app).post('/mcp').send({ jsonrpc: '2.0', method: 'initialize', id: 1 });
 
-      expect(McpServer).toHaveBeenCalledWith({ name: 'ris-mcp', version: VERSION });
+      expect(McpServer).toHaveBeenCalledWith(
+        { name: 'ris-mcp', version: VERSION },
+        { capabilities: { tools: { listChanged: false }, resources: { listChanged: false } } },
+      );
     });
   });
 
@@ -696,5 +702,71 @@ describe('HTTP transport (http.ts)', () => {
       expect(sessions.size).toBe(MAX_SESSIONS);
       expect(sessions.has('s0')).toBe(true);
     });
+  });
+});
+
+describe('rolling network fetch windows', () => {
+  const T = 1_000_000;
+
+  it('refuses the charge over the limit and admits it again once the window has rolled', () => {
+    const windows = createNetworkWindows(2, 10);
+    expect(windows.charge('a', T)).toBe(true);
+    expect(windows.charge('a', T + 30_000)).toBe(true);
+    expect(windows.charge('a', T + 59_999)).toBe(false);
+    // Rolling, not fixed: only the first timestamp has left the window.
+    expect(windows.charge('a', T + 60_000)).toBe(true);
+    expect(windows.charge('a', T + 60_001)).toBe(false);
+  });
+
+  it('drops expired windows on the next charge of any network, without a sweep', () => {
+    const windows = createNetworkWindows(2, 10);
+    for (let i = 0; i < 5; i++) windows.charge('net' + i, T + i);
+    expect(windows.size).toBe(5);
+    // 'net4' was charged at T + 4 and is still inside the window at T + 60_003.
+    windows.charge('late', T + 60_003);
+    expect(windows.size).toBe(2);
+    windows.prune(Infinity);
+    expect(windows.size).toBe(0);
+  });
+
+  it('never holds more windows than the cap and never resets a live quota to make room', () => {
+    const windows = createNetworkWindows(2, 3);
+    windows.charge('full', T);
+    windows.charge('full', T);
+    windows.charge('b', T);
+    windows.charge('c', T);
+
+    // At capacity: every further network shares one overflow window of the same limit.
+    expect(windows.charge('d', T + 1)).toBe(true);
+    expect(windows.charge('e', T + 1)).toBe(true);
+    expect(windows.charge('f', T + 1)).toBe(false);
+    for (let i = 0; i < 1_000; i++) windows.charge('flood' + i, T + 2);
+    expect(windows.size).toBe(3);
+
+    // The pressure neither freed 'full' nor cost 'b' its remaining charge.
+    expect(windows.charge('full', T + 3)).toBe(false);
+    expect(windows.charge('b', T + 3)).toBe(true);
+    expect(windows.charge('b', T + 3)).toBe(false);
+
+    // d carries one charge over from the shared window. The other belongs to e.
+    expect(windows.charge('d', T + 60_000)).toBe(true);
+    expect(windows.charge('d', T + 60_000)).toBe(false);
+    expect(windows.size).toBe(2);
+    expect(windows.charge('d', T + 60_001)).toBe(true);
+  });
+
+  it('does not grant a second allowance when a network leaves the overflow window', () => {
+    const windows = createNetworkWindows(2, 1);
+    expect(windows.charge('a', T)).toBe(true);
+    expect(windows.charge('b', T + 10_000)).toBe(true);
+    expect(windows.charge('b', T + 11_000)).toBe(true);
+    expect(windows.charge('b', T + 60_000)).toBe(false);
+    expect(windows.charge('b', T + 70_000)).toBe(true);
+    expect(windows.charge('b', T + 70_000)).toBe(false);
+    expect(windows.charge('c', T + 70_000)).toBe(true);
+    expect(windows.charge('c', T + 70_000)).toBe(false);
+    windows.prune(Infinity);
+    expect(windows.charge('c', T + 70_000)).toBe(true);
+    expect(windows.charge('c', T + 70_000)).toBe(true);
   });
 });

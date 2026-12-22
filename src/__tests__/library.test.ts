@@ -6,9 +6,8 @@
 
 import { readFileSync } from 'node:fs';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -18,6 +17,9 @@ import {
   RIS_ERROR_META_KEY,
   RIS_TOOL_NAMES,
   UNCOUNTED_TOOLS,
+  createDocumentCache,
+  createRisStats,
+  createRisToolRegistration,
   registerRisTools,
   type RisToolOptions,
 } from '../library.js';
@@ -49,6 +51,83 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('reuses a registration across HTTP servers while passing each request context to the wrapper', async () => {
+  const stats = createRisStats();
+  const documentCache = createDocumentCache();
+  const fetch = vi.fn<Fetch>(async () => new Response('<p>Text</p>'));
+  const contexts: { name: string; clientId?: string; signal: AbortSignal }[] = [];
+  const register = createRisToolRegistration({
+    fetch,
+    stats,
+    documentCache,
+    viewerKeys: 'exact',
+    wrapHandler: (name, handler) => async (args, ctx) => {
+      contexts.push({ name, clientId: ctx.http?.authInfo?.clientId, signal: ctx.mcpReq.signal });
+      return handler(args, ctx);
+    },
+  });
+  const factory = vi.fn(() => {
+    const server = new McpServer({ name: 'host', version: '1' });
+    register(server);
+    return server;
+  });
+  const http = createMcpHandler(factory, { legacy: 'reject' });
+  const version = '2026-07-28';
+  const number = { dokumentnummer: 'NOR12019037' };
+  const mixed = { ...number, url: 'https://www.ris.bka.gv.at/Dokumente/other.html' };
+  async function call(id: number, name: string, args: Record<string, string>): Promise<void> {
+    const clientId = 'client-' + id;
+    const request = new Request('http://localhost/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'Mcp-Method': 'tools/call',
+        'Mcp-Name': name,
+        'MCP-Protocol-Version': version,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: {
+          name,
+          arguments: args,
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': version,
+            'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
+            'io.modelcontextprotocol/clientCapabilities': {},
+          },
+        },
+      }),
+    });
+    const response = await http.fetch(request, {
+      authInfo: { token: 'test', clientId, scopes: [] },
+    });
+    expect(await response.json()).toMatchObject({
+      id,
+      result: { structuredContent: { text: expect.stringContaining('Text') } },
+    });
+  }
+  try {
+    await call(1, 'ris_dokument', mixed);
+    await call(2, 'ris_dokument_abschnitt', mixed);
+    await call(3, 'ris_dokument_abschnitt', number);
+    expect(factory).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(documentCache.size).toBe(2);
+    expect(stats).toMatchObject({ upstreamRequests: 2, documentHits: 1, documentMisses: 2 });
+    expect(contexts).toEqual([
+      { name: 'ris_dokument', clientId: 'client-1', signal: expect.any(AbortSignal) },
+      { name: 'ris_dokument_abschnitt', clientId: 'client-2', signal: expect.any(AbortSignal) },
+      { name: 'ris_dokument_abschnitt', clientId: 'client-3', signal: expect.any(AbortSignal) },
+    ]);
+    expect(new Set(contexts.map((ctx) => ctx.signal)).size).toBe(3);
+  } finally {
+    await http.close();
+  }
+});
+
 describe('registerRisTools', () => {
   it('exposes the library entry in package.json exports', () => {
     const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
@@ -58,11 +137,11 @@ describe('registerRisTools', () => {
     });
   });
 
-  it('registers all 13 tools with title, readOnlyHint and the legal notice', async () => {
+  it('registers all 14 tools with title, readOnlyHint and the legal notice', async () => {
     const client = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([...RIS_TOOL_NAMES].sort());
-    expect(RIS_TOOL_NAMES).toHaveLength(13);
+    expect(RIS_TOOL_NAMES).toHaveLength(14);
     for (const tool of tools) {
       expect(tool.title, tool.name).toBeTruthy();
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
@@ -92,7 +171,8 @@ describe('registerRisTools', () => {
       clientB.callTool(SEARCH),
       clientA.callTool(SEARCH),
     ]);
-    expect(a).toHaveBeenCalledTimes(2);
+    // The two calls on A share work. B still uses its own fetch.
+    expect(a).toHaveBeenCalledTimes(1);
     expect(b).toHaveBeenCalledTimes(1);
   });
 
@@ -157,4 +237,58 @@ describe('registerRisTools', () => {
     expect(result._meta?.[RIS_ERROR_META_KEY]).toBe('validation');
     expect(injected).not.toHaveBeenCalled();
   });
+});
+
+describe('HTTP search caching', () => {
+  it('only reuses a no-cache result after validation, including a change of freshness on 304', async () => {
+    const fetch = vi
+      .fn<Fetch>()
+      .mockResolvedValueOnce(
+        new Response(judikaturBody, { headers: { ETag: '"result"', 'Cache-Control': 'no-cache' } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, { status: 304, headers: { 'Cache-Control': 'max-age=120' } }),
+      )
+      .mockResolvedValueOnce(jsonResponse(judikaturBody));
+    const client = await connect({ fetch });
+    const first = await client.callTool(SEARCH);
+    expect(await client.callTool(SEARCH)).toEqual(first);
+    expect(fetch.mock.calls[1][1].headers).toMatchObject({ 'If-None-Match': '"result"' });
+    expect(await client.callTool(SEARCH)).toEqual(first);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await client.callTool({ ...SEARCH, arguments: { suchworte: 'Mietrecht' } });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await client.close();
+  });
+
+  it('does not store an invalid search body or a response marked no-store', async () => {
+    const headers = { 'Cache-Control': 'max-age=30' };
+    const fetch = vi
+      .fn<Fetch>()
+      .mockResolvedValueOnce(new Response('broken', { headers }))
+      .mockResolvedValueOnce(
+        new Response(judikaturBody, { headers: { 'Cache-Control': 'no-store, max-age=60' } }),
+      )
+      .mockResolvedValueOnce(new Response(judikaturBody, { headers }));
+    const client = await connect({ fetch });
+    expect((await client.callTool(SEARCH)).isError).toBe(true);
+    for (let i = 0; i < 3; i++) expect((await client.callTool(SEARCH)).isError).toBeFalsy();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await client.close();
+  });
+});
+
+it('bounds cached searches by entry count and response length', async () => {
+  const fetch = vi.fn<Fetch>(
+    async (url) =>
+      new Response(judikaturBody + (url.includes('large') ? ' '.repeat(50_000) : ''), {
+        headers: { 'Cache-Control': 'max-age=120' },
+      }),
+  );
+  const client = await connect({ fetch });
+  for (const suchworte of ['a', 'b', 'c', 'd', 'e', 'f', 'f', 'a', 'large', 'large']) {
+    await client.callTool({ ...SEARCH, arguments: { suchworte } });
+  }
+  expect(fetch).toHaveBeenCalledTimes(9);
+  await client.close();
 });

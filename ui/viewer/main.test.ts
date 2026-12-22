@@ -190,10 +190,10 @@ function section(overrides: Partial<DocumentChunk> = {}): ToolPayload {
 }
 
 /** Install a host that already holds a viewer snapshot. */
-function hostHolding(snapshot: unknown, extra: Record<string, unknown> = {}): void {
+function hostHolding(snapshot: unknown, extra: Record<string, unknown> = {}, version = 2): void {
   Object.assign(globalThis, {
     openai: {
-      widgetState: { privateContent: { risViewer: { version: 1, payload: snapshot } } },
+      widgetState: { privateContent: { risViewer: { version, payload: snapshot } } },
       setWidgetState: vi.fn(),
       ...extra,
     },
@@ -482,6 +482,16 @@ describe('rung 1: the mounting result arrives as structured content', () => {
     expect(text()).toContain('Erster Abschnitt.');
   });
 
+  it('repeats an explicitly supplied URL alongside the document number', async () => {
+    const url = 'https://www.ris.bka.gv.at/Dokumente/other.html';
+    await mount();
+    deliver(structuredPayload({ via_url: true, source_url: url }));
+    await connect();
+    expect(calls()).toEqual([
+      { name: 'ris_dokument_abschnitt', arguments: { dokumentnummer: 'BVWGT_1', url, offset: 0 } },
+    ]);
+  });
+
   it('addresses a document with no Dokumentnummer by its source URL', async () => {
     const url = 'https://www.ris.bka.gv.at/Dokumente/Bvwg/BVWGT_1/BVWGT_1.html';
 
@@ -489,9 +499,6 @@ describe('rung 1: the mounting result arrives as structured content', () => {
     deliver(structuredPayload({ dokumentnummer: undefined, source_url: url }));
     await connect();
 
-    // Never both identifiers: the chunk tool given a `url` resolves through the
-    // URL branch of the loader, which builds a different metadata header and
-    // shifts every offset the viewer holds.
     expect(calls()).toEqual([{ name: 'ris_dokument_abschnitt', arguments: { url, offset: 0 } }]);
   });
 
@@ -1021,6 +1028,43 @@ describe('reopening a conversation', () => {
     ]);
   });
 
+  it.each([
+    [1, 737],
+    [2, 0],
+  ])(
+    'restores a number-only v%i snapshot with mixed input at offset %i',
+    async (version, offset) => {
+      const setWidgetState = vi.fn();
+      const key = {
+        dokumentnummer: snapshot.dokumentnummer,
+        url: 'https://www.ris.bka.gv.at/Dokumente/doc.html',
+      };
+      hostHolding(snapshot, { setWidgetState }, version);
+      await mount();
+      deliverInput?.(key);
+      deliver(emptyPayload());
+      await connect();
+      expect(calls()).toEqual([{ name: 'ris_dokument_abschnitt', arguments: { ...key, offset } }]);
+      expect(setWidgetState).toHaveBeenLastCalledWith({
+        privateContent: { risViewer: { version: 2, payload: expect.objectContaining(key) } },
+      });
+    },
+  );
+
+  it('discards a stored position for the same number opened from another URL', async () => {
+    hostHolding({ ...snapshot, url: 'https://www.ris.bka.gv.at/Dokumente/other.html' });
+    await mount();
+    deliverInput?.({ dokumentnummer: snapshot.dokumentnummer });
+    deliver(emptyPayload());
+    await connect();
+    expect(calls()).toEqual([
+      {
+        name: 'ris_dokument_abschnitt',
+        arguments: { dokumentnummer: snapshot.dokumentnummer, offset: 0 },
+      },
+    ]);
+  });
+
   it('ignores a stored position that belongs to a different document', async () => {
     hostHolding(snapshot);
 
@@ -1101,7 +1145,7 @@ describe('storing what is on screen', () => {
     expect(setWidgetState).toHaveBeenLastCalledWith({
       privateContent: {
         risViewer: {
-          version: 1,
+          version: 2,
           payload: {
             dokumentnummer: 'NOR12019037',
             title: 'Titel',

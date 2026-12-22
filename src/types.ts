@@ -359,6 +359,10 @@ export const DocumentChunkOutputShape = {
  * document — `ris_dokument_abschnitt` starts the canonical series at 0.
  */
 export const DocumentOutputShape = {
+  via_url: z
+    .boolean()
+    .optional()
+    .describe('Both number and URL were supplied. Use both when paging.'),
   attribution: AttributionSchema.optional(),
   /** Absent for a URL-addressed document, exactly as in the chunk shape above. */
   dokumentnummer: z
