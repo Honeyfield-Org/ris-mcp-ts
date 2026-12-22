@@ -12,7 +12,7 @@ import { NodeStreamableHTTPServerTransport, toNodeHandler } from '@modelcontextp
 import { createMcpHandler, isLegacyRequest } from '@modelcontextprotocol/server';
 import type { Express, NextFunction, Request, Response } from 'express';
 import express from 'express';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 
 import { SessionRateLimitError } from './client.js';
 import { createDocumentCache, DocumentCacheBudget } from './document-cache.js';
