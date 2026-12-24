@@ -38,9 +38,15 @@ jobs:
       - name: Generate release notes
         id: notes
         run: |
+          CURRENT_TAG=${GITHUB_REF#refs/tags/}
+          NOTES_FILE=".github/release-notes/$CURRENT_TAG.md"
+          if [ -s "$NOTES_FILE" ]; then
+            cp "$NOTES_FILE" release-notes.md
+            exit 0
+          fi
+
           # Find previous tag
           PREV_TAG=$(git tag --sort=-version:refname | head -2 | tail -1)
-          CURRENT_TAG=${GITHUB_REF#refs/tags/}
 
           if [ "$PREV_TAG" = "$CURRENT_TAG" ]; then
             # First release — use all commits
