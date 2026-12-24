@@ -361,7 +361,19 @@ describe('SSRF protection on search-derived content URL', () => {
 // 2. String Max-Length Tests
 // =============================================================================
 
+// Valid inputs reach the search API. An empty result is a successful response.
+function stubEmptySearch(): () => void {
+  const body = { OgdSearchResult: { OgdDocumentResults: { Hits: 0 } } };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => Response.json(body)),
+  );
+  return () => vi.unstubAllGlobals();
+}
+
 describe('String max-length validation', () => {
+  beforeEach(stubEmptySearch);
+
   const longString = 'x'.repeat(1001);
 
   it('should reject suchworte exceeding 1000 chars on ris_bundesrecht', async () => {
@@ -433,8 +445,8 @@ describe('String max-length validation', () => {
       arguments: { suchworte: 'x'.repeat(1000) },
     });
 
-    // Should not be a validation error (may still fail due to API, but not Zod)
     expect(result.isError).not.toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -443,6 +455,8 @@ describe('String max-length validation', () => {
 // =============================================================================
 
 describe('Enum restrictions on applikation and gericht', () => {
+  beforeEach(stubEmptySearch);
+
   it('should reject invalid applikation on ris_bundesrecht', async () => {
     const result = await client.callTool({
       name: 'ris_bundesrecht',
@@ -458,9 +472,9 @@ describe('Enum restrictions on applikation and gericht', () => {
       arguments: { suchworte: 'test', applikation: 'BrKons' },
     });
 
-    // Should not be a schema validation error
     expect(result.isError).not.toBe(true);
-  }, 15000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
 
   it('should reject invalid applikation on ris_landesrecht', async () => {
     const result = await client.callTool({
@@ -478,6 +492,7 @@ describe('Enum restrictions on applikation and gericht', () => {
     });
 
     expect(result.isError).not.toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('should reject invalid gerichtsbarkeit on ris_judikatur', async () => {
@@ -497,7 +512,8 @@ describe('Enum restrictions on applikation and gericht', () => {
     });
 
     expect(result.isError).not.toBe(true);
-  }, 15000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
 
   it('should reject arbitrary string as applikation probe attempt', async () => {
     const result = await client.callTool({

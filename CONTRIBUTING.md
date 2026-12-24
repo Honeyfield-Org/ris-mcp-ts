@@ -114,7 +114,8 @@ Run `pnpm run build` after each change (or use `pnpm run dev` in a separate term
 
 ### Language
 
-- **Tool descriptions and error messages** are written in **German** (the target audience is Austrian legal professionals)
+- Write tool titles and user-facing errors in **German**.
+- Write tool descriptions and parameter descriptions in **English**.
 - Code, comments, and documentation are in **English**
 
 ### TypeScript / ESM
@@ -143,7 +144,7 @@ Tests use [Vitest](https://vitest.dev/) and are located in `src/__tests__/`.
 
 | Command | Description |
 |---------|-------------|
-| `pnpm test` | Run all tests |
+| `pnpm test` | Run the offline server tests |
 | `pnpm run test:watch` | Run tests in watch mode |
 | `pnpm run test:coverage` | Run tests with coverage report |
 | `pnpm run test:integration` | Run integration tests (requires network) |
@@ -153,7 +154,7 @@ Tests use [Vitest](https://vitest.dev/) and are located in `src/__tests__/`.
 - Place test files in `src/__tests__/` with the naming pattern `*.test.ts`
 - Co-locate tests with the module they cover (e.g., `client.test.ts` tests `client.ts`)
 - Use descriptive test names that explain the expected behavior
-- Mock external HTTP calls — avoid hitting the real RIS API in unit tests
+- Stub RIS requests in unit and end-to-end tests. Put live checks in `src/__tests__/integration/` and run them with `pnpm run test:integration`.
 
 ## Adding a New Tool
 
@@ -166,13 +167,16 @@ Import `McpServer` from `@modelcontextprotocol/server` and use `registerAppTool`
 from `@modelcontextprotocol/ext-apps/server` for tools with a widget. Other
 tools use `server.registerTool`. Wrap the input and output shapes with
 `z.object(...)`. Pass `ctx.mcpReq.signal` through to each RIS operation.
-Use a German display title, English descriptions and German error messages.
+Limit free-text inputs with `.max()` and use enums for fixed choices.
+For search tools, keep the read-only annotations, `SEARCH_WIDGET_META` and
+`buildQueryEcho` so the result list can repeat the search on the next page.
 
 ### 2. Register in the barrel file
 
 Add the registration to `registerToolsOn` in `src/tools/index.ts` and the tool
 name to `RIS_TOOL_NAMES` in `src/library.ts`. Reuse the supplied document
 service so concurrency and viewer state survive across stateless requests.
+Update the tool lists in `README.md` and `CLAUDE.md`.
 
 ### 3. Write tests
 

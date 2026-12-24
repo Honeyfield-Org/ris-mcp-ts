@@ -31,8 +31,8 @@ generated sources are never stale; you rarely call it by hand.
 ## Testing
 
 ```bash
-pnpm test                # Server unit tests (1236 tests, 27 files) — node env
-pnpm run test:ui         # Widget tests under ui/ (456 tests, 10 files) — jsdom env
+pnpm test                # Offline server tests (Node.js)
+pnpm run test:ui         # Widget tests under ui/ (jsdom)
 pnpm run test:watch      # Run tests in watch mode
 pnpm run test:coverage   # Tests with V8 coverage report
 pnpm run test:integration # Integration tests (separate config, requires network)
@@ -43,6 +43,12 @@ Two separate vitest projects, because the widget needs a DOM and the server must
 not have one: `vitest.config.ts` (node, excludes `ui/**`) and
 `vitest.ui.config.ts` (jsdom, only `ui/**/*.test.ts`). `pnpm run check` runs
 both.
+
+Keep `pnpm test` offline. Stub RIS requests even when a test uses
+`InMemoryTransport`. The transport connects the test client to the MCP server,
+but a valid tool call can still reach RIS. Restore any global fetch stub after
+each test. Put live checks in `src/__tests__/integration/` and run them with
+`pnpm run test:integration`.
 
 The host-sim suite (`tests/host-sim/`, 32 specs in 4 files) is the third suite
 and the only one outside vitest: Playwright mounts the *built* bundles in real
@@ -124,6 +130,15 @@ pnpm run format:check    # Prettier check
 ```
 
 Pre-commit hooks (Husky) auto-run `prettier --write` and `eslint --fix` on staged `.ts` files. Commits must follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`, etc.) — enforced by commitlint.
+
+### Dependencies
+
+Dependabot groups weekly npm minor and patch updates. Review npm major
+upgrades separately. The GitHub Actions group includes major updates.
+For a transitive alert, use `pnpm why <package>` to identify the parent.
+Prefer a compatible lockfile update, then a parent upgrade. Document any
+required `pnpm.overrides` entry. Check the resolved versions with
+`pnpm why <package>` and run `pnpm audit` and `pnpm run check`.
 
 ## Code Architecture
 
@@ -807,11 +822,11 @@ Unknown prefixes fall back to a Justiz search.
 | `src/__tests__/http.test.ts` | HTTP transport tests |
 | `Dockerfile` | Multi-stage build (node:22-alpine) |
 | `.dockerignore` | Docker build excludes |
-| `.github/workflows/release.yml` | CI/CD: release + Lightsail deploy |
+| `.github/workflows/release.yml` | Publishes the release, npm package, registry entry and Docker image, then calls the deploy workflow |
+| `.github/workflows/deploy.yml` | Switches the gateway image and verifies the live MCP endpoint. Also supports manual rollback. |
 
 ## Documentation
 
 - API Docs: `docs/Dokumentation_OGD-RIS_API.md` (Markdown) / `docs/Dokumentation_OGD-RIS_API.pdf`
-- Deployment Spec: `specs/done/AWS_LIGHTSAIL_DEPLOYMENT.md` — local only, `specs/` is gitignored
 - Decisions log: `DECISIONS.md` (Aktiv / Offen / Verworfen) — read it before changing anything structural
 - RIS API v2.6: https://data.bka.gv.at/ris/api/v2.6/
