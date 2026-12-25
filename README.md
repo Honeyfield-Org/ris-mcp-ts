@@ -652,7 +652,9 @@ The [RIS technical conditions](https://www.ris.bka.gv.at/UI/Ogd.aspx) specify a 
 of 0.5 requests per second and prohibit parallel connections. One queue per server process
 covers all HTTP users, stdio and library registrations in that process. The client waits
 at least two seconds after each response finishes or fails. Retries, redirects, validation
-requests and fallback searches each take their own turn. Cache hits skip the queue.
+requests and fallback searches each take their own turn. Hits in the server's own
+caches skip the queue. A custom `fetch` hook runs only after the queue grants a
+slot, even if the hook serves a cached response.
 Ten uncached documents take at least 18 seconds plus transfer time.
 
 The queue holds up to 12 requests behind the active one. If it fills, new downloads

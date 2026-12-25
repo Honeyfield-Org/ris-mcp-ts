@@ -232,7 +232,7 @@ Found a bug or have a feature request? Please [open an issue](../../issues) usin
 Releases are automated via GitHub Actions with [OIDC trusted publishing](https://docs.npmjs.com/trusted-publishers/) — no npm tokens required. Direct pushes to `main` are blocked, so the version bump goes through a pull request like any other change, and the tag is set on the merged commit:
 
 1. On a branch, bump `version` in `package.json` and both `version` fields in `server.json` (`.version` and `.packages[0].version`) to the new number. Do not use `pnpm version` — it would also create a local tag on the unmerged commit.
-   To supply the full GitHub release text, include `.github/release-notes/vx.y.z.md` in the tagged commit. If the file is missing or empty, the workflow groups commit titles by type.
+   To supply the full GitHub release text, include `.github/release-notes/vx.y.z.md` in the tagged commit. If the file is missing, empty or contains only whitespace, the workflow groups commit titles by type.
 2. Commit as `chore(release): x.y.z (#<PRs since the last release>)`, open a PR, wait for CI, merge.
 3. Tag the merged commit on `main` and push the tag:
 
