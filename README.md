@@ -52,6 +52,10 @@ including `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version`.
 
 ## Quick Start
 
+Before connecting to RIS, review the [access limits](#ris-access-limits).
+The defaults retain v1.10.0's parallel document loading. For the timing
+published by RIS, set `RIS_REQUEST_INTERVAL_MS=2000` and `RIS_MAX_CONCURRENCY=1`.
+
 Run directly without installation:
 
 ```bash
@@ -648,17 +652,48 @@ registerRisTools(server, {
 
 ### RIS access limits
 
-The [RIS technical conditions](https://www.ris.bka.gv.at/UI/Ogd.aspx) specify a maximum
-of 0.5 requests per second and prohibit parallel connections. One queue per server process
-covers all HTTP users, stdio and library registrations in that process. The client waits
-at least two seconds after each response finishes or fails. Retries, redirects, validation
-requests and fallback searches each take their own turn. Hits in the server's own
-caches skip the queue. A custom `fetch` hook runs only after the queue grants a
-slot, even if the hook serves a cached response.
-Ten uncached documents take at least 18 seconds plus transfer time.
+**The defaults allow parallel requests.** With both variables unset, the npm package
+and a normal Docker build keep v1.10.0 timing. Each registration can load four
+documents at once. There is no fixed delay or process-wide limit on concurrent
+searches. The HTTP quotas below still apply.
 
-The queue holds up to 12 requests behind the active one. If it fills, new downloads
-fail with a rate-limit error. During a provider pause, requests fail locally and
+The [RIS technical conditions](https://www.ris.bka.gv.at/UI/Ogd.aspx) specify at most
+0.5 requests per second and prohibit parallel connections. The defaults do **not**
+enforce these conditions. Operators are responsible for configuring their deployments.
+We recommend these settings for RIS access. The project's gateway image uses them.
+
+```bash
+RIS_REQUEST_INTERVAL_MS=2000 RIS_MAX_CONCURRENCY=1 npx -y ris-mcp-ts
+```
+
+In Claude Desktop, add this property alongside `command` and `args` in the server entry.
+
+```json
+{
+  "env": {
+    "RIS_REQUEST_INTERVAL_MS": "2000",
+    "RIS_MAX_CONCURRENCY": "1"
+  }
+}
+```
+
+Set the variables before starting the process or importing the library. Restart after
+changes. Empty, negative, fractional or out-of-range values cause a startup error.
+
+| Variable | Behavior |
+| --- | --- |
+| `RIS_REQUEST_INTERVAL_MS` | Pause in milliseconds from 0 to 2147483647. Each request start, completion or failure restarts the pause. A positive interval alone permits one network request at a time. |
+| `RIS_MAX_CONCURRENCY` | Positive safe integer. Sets the document load limit per registration and a shared cap on all simultaneous RIS requests in the process, including searches. Setting it to 4 also limits searches. |
+
+With the recommended settings, ten uncached direct downloads take at least 18 seconds
+plus transfer time. Retries, redirects, validation requests and fallback searches each
+take their own turn. Hits in the server's own caches skip the queue. A custom `fetch`
+hook runs after scheduling, even if the hook serves a cached response.
+
+With a process-wide cap, up to 12 additional requests can wait for a slot. If the
+queue fills, new requests fail with a rate-limit error. In every configuration,
+provider pauses apply across registrations. The longest outstanding pause wins.
+During a pause, requests fail locally and
 preserve the upstream status for 5xx outages. A 429 without a usable
 `Retry-After` pauses downloads for one minute. A document lookup stops on 429.
 The client sends `Connection: close` and identifies itself as `ris-mcp-ts/<version>`
@@ -686,7 +721,7 @@ The bundled HTTP server trusts one proxy hop. Older clients receive a session. M
 uses stateless HTTP, so readers behind the same proxy or hosted connector can share one IP
 or IPv6 subnet. The server allows four times the session capacity for these networks.
 Only an authenticated host can reliably assign a separate allowance to each reader.
-The following internal quotas are subject to the stricter shared RIS limit above.
+The following internal quotas apply independently of the RIS request settings above.
 
 | HTTP scope | MCP requests per minute | RIS fetches per rolling 60 seconds | Cached documents | Cached text characters |
 | --- | ---: | ---: | ---: | ---: |
@@ -704,8 +739,7 @@ Tool and resource lists stay fixed, so the server declares `listChanged: false` 
 inputs so a number paired with an explicit URL has its own cache entry. On stdio each connection
 has its own registration and the HTTP rate limits do not apply.
 
-- Four document loads per registration can be in progress across batches, single calls and viewer misses.
-  Their network requests still run one at a time across the process.
+- Batches, single calls and viewer misses share the registration's document load limit.
   Identical pending lookups share a request. Cancelling one caller leaves the others running.
 - A batch of ten can require 30 fetches before retries and redirects. Cache hits cost no fetches.
   If the budget runs out, the batch retains successful items and reports errors for any remaining

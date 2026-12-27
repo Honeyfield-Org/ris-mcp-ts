@@ -1,10 +1,21 @@
-/**
- * One queue for all RIS hosts, transports and registrations in this process.
- * https://www.ris.bka.gv.at/UI/Ogd.aspx — Technische Rahmenbedingungen
- */
-const PAUSE_MS = 2_000;
-// Twelve waiters already need at least 24s with a busy upstream. Leave some
-// room for actual transfers within the client's default 30s attempt timeout.
+function setting(name: string, min: number, max: number): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+// Node timers cannot represent delays above a signed 32-bit integer.
+const PAUSE_MS = setting('RIS_REQUEST_INTERVAL_MS', 0, 2_147_483_647) ?? 0;
+const concurrency = setting('RIS_MAX_CONCURRENCY', 1, Number.MAX_SAFE_INTEGER);
+// v1.10 limited document loads per registration only. An explicit setting
+// also caps network requests across all registrations, including searches.
+export const documentConcurrency = concurrency ?? 4;
+const MAX_ACTIVE = concurrency ?? (PAUSE_MS > 0 ? 1 : Infinity);
+// With the gateway's two-second pause, twelve waiting calls need at least 24s.
 const MAX_WAITING = 12;
 
 function wait(ms: number, signal: AbortSignal): Promise<void> {
@@ -22,7 +33,7 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 class RisScheduler {
-  private active = false;
+  private active = 0;
   private readonly queue = new Set<() => void>();
   private nextStart = 0;
   // Share the status, never an upstream body belonging to another caller.
@@ -43,14 +54,17 @@ class RisScheduler {
       const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
       if (Number.isFinite(delay) && delay >= 0) ms = delay;
     }
-    if (ms > 0) this.cooldown = { until: performance.now() + ms, status: response.status };
+    const until = performance.now() + ms;
+    if (ms > 0 && (!this.cooldown || until > this.cooldown.until)) {
+      this.cooldown = { until, status: response.status };
+    }
   }
 
   /** Undefined means backpressure. Never dispatch or charge a refused call. */
   async run<T>(signal: AbortSignal, send: () => Promise<T>): Promise<T | undefined> {
     signal.throwIfAborted();
     if (this.queue.size >= MAX_WAITING || this.cooldownStatus !== undefined) return;
-    if (this.active) {
+    if (this.active >= MAX_ACTIVE) {
       await new Promise<void>((resolve, reject) => {
         const wake = (): void => {
           signal.removeEventListener('abort', cancel);
@@ -63,8 +77,9 @@ class RisScheduler {
         this.queue.add(wake);
         signal.addEventListener('abort', cancel, { once: true });
       });
+    } else {
+      this.active++;
     }
-    this.active = true;
     try {
       signal.throwIfAborted();
       if (this.cooldownStatus !== undefined) return;
@@ -72,7 +87,11 @@ class RisScheduler {
       while (performance.now() < this.nextStart) {
         await wait(this.nextStart - performance.now(), signal);
         signal.throwIfAborted();
+        if (this.cooldownStatus !== undefined) return;
       }
+      // Stagger starts even with multiple slots. Each completed transfer also
+      // starts a fresh pause, including failures and redirects.
+      this.nextStart = performance.now() + PAUSE_MS;
       try {
         return await send();
       } finally {
@@ -85,7 +104,7 @@ class RisScheduler {
         this.queue.delete(next);
         next();
       } else {
-        this.active = false;
+        this.active--;
       }
     }
   }
