@@ -5,6 +5,10 @@ import { loadDocument } from '../document-loader.js';
 import { createFetchContext, fetchContext } from '../fetch-context.js';
 import { risErrorKind } from '../helpers.js';
 
+vi.hoisted(() => {
+  vi.stubEnv('RIS_REQUEST_INTERVAL_MS', '2000');
+  vi.stubEnv('RIS_MAX_CONCURRENCY', '1');
+});
 vi.unmock('../ris-scheduler.js');
 
 const url = 'https://ris.bka.gv.at/doc.html';
@@ -24,6 +28,7 @@ describe('shared RIS provider limit', () => {
 
   afterAll(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   it('serializes registrations and bare client calls until two seconds after the last byte', async () => {

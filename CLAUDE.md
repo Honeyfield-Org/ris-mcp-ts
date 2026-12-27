@@ -149,7 +149,7 @@ src/
 ├── server.ts          # Fresh MCP server factory for both transports
 ├── library.ts         # SDK v2 registration, per-principal services and host hooks
 ├── client.ts          # HTTP client for RIS API, error classes, URL construction
-├── ris-scheduler.ts   # Serial upstream requests and shared provider cooldown
+├── ris-scheduler.ts   # Configurable request pacing and shared provider cooldown
 ├── types.ts           # Zod schemas + TypeScript types
 ├── facets.ts          # Zod-free vocabulary shared with the widget (see Key Patterns)
 ├── parser.ts          # JSON parsing and response normalization
@@ -322,7 +322,7 @@ Each tool lives in `src/tools/<name>.ts` and exports a `register<Name>Tool(serve
 ### Constants
 
 - **Timeout**: 30,000ms (30 seconds)
-- **RIS traffic**: All upstream attempts go through `fetchHop` in `client.ts`. Hold the single process-wide slot through body consumption, then pause for at least 2s. Each retry, fallback and redirect needs a new slot. Keep redirects manual. Only offline fixtures bypass the scheduler. `ris-scheduler.test.ts` uses the real queue and a simulated clock. See [RIS technical conditions](https://www.ris.bka.gv.at/UI/Ogd.aspx) for access times and notification requirements.
+- **RIS traffic**: All upstream attempts go through `fetchHop` in `client.ts`. Default to four document loads per registration with no global cap or pause. `RIS_MAX_CONCURRENCY` sets both the per-registration document cap and process-wide request cap. `RIS_REQUEST_INTERVAL_MS` restarts on each start and completion. A positive interval alone serializes requests. The release workflow builds the `gateway` Docker target with one slot and a 2s pause, matching the live integration tests. Always share provider cooldowns across the process. Each retry, fallback and redirect needs a new slot. Keep redirects manual. Only offline fixtures bypass the scheduler. `ris-scheduler.test.ts` uses the real queue and a simulated clock. See [RIS technical conditions](https://www.ris.bka.gv.at/UI/Ogd.aspx) for access times and notification requirements.
 - **Character limit**: 25,000 characters (formatting.ts `CHARACTER_LIMIT`, exported — it is also the chunk size of `ris_dokument_abschnitt`)
 - **Structured-content budget**: 45,000 characters of serialized `structuredContent` per search page (structured-search.ts `DEFAULT_STRUCTURED_CONTENT_BUDGET`, env `RIS_STRUCTURED_CONTENT_BUDGET`); a page over it is delivered at the next smaller RIS page size whose offset stays exact, never by cutting `documents[]`
 - **Document cache**: 10 entries / 1,000,000 characters by default, 40 / 4,000,000 per stateless HTTP network. All HTTP registrations share a 100,000,000-character ceiling. Entries expire 10 minutes after the last viewer open. Batch entries are evicted first, and a batch that does not fit beside the live viewers — in its own cache or under the shared ceiling — is refused before anything is evicted for it (document-cache.ts).
@@ -753,7 +753,7 @@ in every client.
 | `ris_landesgesetzblatt` | State Law Gazettes | /Landesrecht |
 | `ris_regierungsvorlagen` | Government Bills | /Sonstige |
 | `ris_dokument` | Full document text; a rendered RIS website page is scoped to the document it displays (see [Rendered RIS pages](#rendered-ris-pages-scoperiscontent)) | Direct URL + fallback |
-| `ris_dokumente` | Ordered excerpts of 1–10 document numbers, four concurrent loads per registration, 25k shared character budget | same loader as `ris_dokument` |
+| `ris_dokumente` | Ordered excerpts of 1–10 document numbers, four concurrent loads per registration by default, 25k shared character budget | same loader as `ris_dokument` |
 | `ris_dokument_abschnitt` | One section of an open document, by character offset; app-only (`_meta.ui.visibility: ["app"]`), feeds the document viewer widget | cache, else same path as `ris_dokument` |
 | `ris_bezirke` | District authority decisions | /Bezirke |
 | `ris_gemeinden` | Municipal law | /Gemeinden |

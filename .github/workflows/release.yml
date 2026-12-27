@@ -215,7 +215,7 @@ jobs:
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
-          docker build \
+          docker build --target gateway \
             -t "$ECR_REGISTRY/$ECR_REPO:$VERSION" \
             -t "$ECR_REGISTRY/$ECR_REPO:latest" .
           docker push "$ECR_REGISTRY/$ECR_REPO:$VERSION"
