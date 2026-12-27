@@ -34,6 +34,8 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
 
 class RisScheduler {
   private active = 0;
+  // Only the oldest waiting request may run the pause timer. Transfers can overlap.
+  private starting = false;
   private readonly queue = new Set<() => void>();
   private nextStart = 0;
   // Share the status, never an upstream body belonging to another caller.
@@ -60,11 +62,22 @@ class RisScheduler {
     }
   }
 
+  private wakeNext(): void {
+    if (this.starting || this.active >= MAX_ACTIVE) return;
+    const next = this.queue.values().next().value;
+    if (!next) return;
+    this.queue.delete(next);
+    // Reserve the turn before resolving the promise so new calls cannot pass it.
+    this.starting = true;
+    next();
+  }
+
   /** Undefined means backpressure. Never dispatch or charge a refused call. */
   async run<T>(signal: AbortSignal, send: () => Promise<T>): Promise<T | undefined> {
     signal.throwIfAborted();
-    if (this.queue.size >= MAX_WAITING || this.cooldownStatus !== undefined) return;
-    if (this.active >= MAX_ACTIVE) {
+    const admitted = this.active + Number(this.starting) + this.queue.size;
+    if (admitted >= MAX_ACTIVE + MAX_WAITING || this.cooldownStatus !== undefined) return;
+    if (this.starting || this.active >= MAX_ACTIVE) {
       await new Promise<void>((resolve, reject) => {
         const wake = (): void => {
           signal.removeEventListener('abort', cancel);
@@ -78,7 +91,7 @@ class RisScheduler {
         signal.addEventListener('abort', cancel, { once: true });
       });
     } else {
-      this.active++;
+      this.starting = true;
     }
     try {
       signal.throwIfAborted();
@@ -92,20 +105,19 @@ class RisScheduler {
       // Stagger starts even with multiple slots. Each completed transfer also
       // starts a fresh pause, including failures and redirects.
       this.nextStart = performance.now() + PAUSE_MS;
-      try {
-        return await send();
-      } finally {
-        // The entire response body (or its cancellation) is part of the slot.
-        this.nextStart = performance.now() + PAUSE_MS;
-      }
+      this.active++;
     } finally {
-      const next = this.queue.values().next().value;
-      if (next) {
-        this.queue.delete(next);
-        next();
-      } else {
-        this.active--;
-      }
+      this.starting = false;
+      this.wakeNext();
+    }
+
+    try {
+      return await send();
+    } finally {
+      // The entire response body (or its cancellation) is part of the slot.
+      this.nextStart = performance.now() + PAUSE_MS;
+      this.active--;
+      this.wakeNext();
     }
   }
 }

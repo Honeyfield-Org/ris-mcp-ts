@@ -58,6 +58,28 @@ describe('RIS request settings', () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it.each([2, 8])('admits %i document loads per registration', async (limit) => {
+    await settings('0', String(limit));
+    const { DocumentService } = await import('../document-service.js');
+    const { createDocumentCache } = await import('../document-cache.js');
+    const { createFetchContext, fetchContext } = await import('../fetch-context.js');
+    const context = createFetchContext(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      return new Response('<p>Text</p>');
+    });
+    const documents = new DocumentService(createDocumentCache(), context.stats);
+    const loads = fetchContext.run(context, () =>
+      Array.from({ length: 10 }, (_, i) =>
+        documents.load({ dokumentnummer: `NOR1201903${i}`, responseFormat: 'markdown' }, signal),
+      ),
+    );
+    await advance(0);
+    // Count admissions before the process-wide fetch limit can mask a wrong document limit.
+    expect(context.stats.documentMisses).toBe(limit);
+    await advance(50);
+    expect((await Promise.all(loads)).every((result) => result.success)).toBe(true);
+  });
+
   it('staggers parallel starts and waits again after each transfer', async () => {
     const { risScheduler } = await settings('100', '2');
     const starts: number[] = [];
@@ -71,6 +93,20 @@ describe('RIS request settings', () => {
     expect(starts).toEqual([0, 100, 450]);
   });
 
+  it('starts short transfers in FIFO order when a slot opens during the pause', async () => {
+    const { risScheduler } = await settings('50', '2');
+    const starts: number[] = [];
+    const requests = [0, 1, 2, 3].map((id) =>
+      risScheduler.run(signal, () => {
+        starts.push(id);
+        return new Promise<void>((resolve) => setTimeout(resolve, 5));
+      }),
+    );
+    await vi.runAllTimersAsync();
+    await Promise.all(requests);
+    expect(starts).toEqual([0, 1, 2, 3]);
+  });
+
   it('rechecks provider cooldowns during a wait', async () => {
     const { risScheduler } = await settings('100', '2');
     const send = vi.fn(
@@ -78,13 +114,32 @@ describe('RIS request settings', () => {
     );
     const first = risScheduler.run(signal, send);
     const second = risScheduler.run(signal, send);
+    const queued = risScheduler.run(signal, send);
     await advance(99);
     expect(send).toHaveBeenCalledTimes(1);
     risScheduler.observe(new Response(null, { status: 429 }));
     await advance(401);
     expect(await first).toBe('ok');
     expect(await second).toBeUndefined();
+    expect(await queued).toBeUndefined();
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes a cancelled turn to the next waiter without delaying it', async () => {
+    const { risScheduler } = await settings('100', '2');
+    const controller = new AbortController();
+    const first = risScheduler.run(
+      signal,
+      () => new Promise<void>((resolve) => setTimeout(resolve, 200)),
+    );
+    const cancelled = risScheduler.run(controller.signal, async () => 'cancelled');
+    const next = risScheduler.run(signal, async () => performance.now());
+    await advance(50);
+    controller.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+    await advance(150);
+    await expect(next).resolves.toBe(100);
+    await first;
   });
 
   it('keeps the longest provider pause when concurrent responses arrive out of order', async () => {
