@@ -690,8 +690,9 @@ plus transfer time. Retries, redirects, validation requests and fallback searche
 take their own turn. Hits in the server's own caches skip the queue. A custom `fetch`
 hook runs after scheduling, even if the hook serves a cached response.
 
-With a process-wide cap, up to 12 additional requests can wait for a slot. If the
-queue fills, new requests fail with a rate-limit error. In every configuration,
+With a process-wide cap, one request can reserve the next start during a pause.
+Up to 12 more requests can queue behind it. When the queue is full, new requests
+fail immediately with a rate-limit error. In every configuration,
 provider pauses apply across registrations. The longest outstanding pause wins.
 During a pause, requests fail locally and
 preserve the upstream status for 5xx outages. A 429 without a usable

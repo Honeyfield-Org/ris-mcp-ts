@@ -75,8 +75,7 @@ class RisScheduler {
   /** Undefined means backpressure. Never dispatch or charge a refused call. */
   async run<T>(signal: AbortSignal, send: () => Promise<T>): Promise<T | undefined> {
     signal.throwIfAborted();
-    const admitted = this.active + Number(this.starting) + this.queue.size;
-    if (admitted >= MAX_ACTIVE + MAX_WAITING || this.cooldownStatus !== undefined) return;
+    if (this.queue.size >= MAX_WAITING || this.cooldownStatus !== undefined) return;
     if (this.starting || this.active >= MAX_ACTIVE) {
       await new Promise<void>((resolve, reject) => {
         const wake = (): void => {

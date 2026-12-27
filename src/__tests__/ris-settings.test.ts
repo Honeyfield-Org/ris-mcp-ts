@@ -107,6 +107,23 @@ describe('RIS request settings', () => {
     expect(starts).toEqual([0, 1, 2, 3]);
   });
 
+  it('rejects overflow immediately when the pause leaves parallel slots idle', async () => {
+    const { risScheduler } = await settings('2000', '4');
+    const send = vi.fn(() => new Promise<number>((resolve) => setTimeout(() => resolve(1), 5)));
+    const requests = Array.from({ length: 16 }, async () => {
+      const result = await risScheduler.run(signal, send);
+      return result === undefined ? { rejectedAt: performance.now() } : result;
+    });
+    await vi.runAllTimersAsync();
+    // One transfer is active, one owns the pause timer and twelve can queue.
+    expect(await Promise.all(requests)).toEqual([
+      ...Array(14).fill(1),
+      { rejectedAt: 0 },
+      { rejectedAt: 0 },
+    ]);
+    expect(send).toHaveBeenCalledTimes(14);
+  });
+
   it('rechecks provider cooldowns during a wait', async () => {
     const { risScheduler } = await settings('100', '2');
     const send = vi.fn(
